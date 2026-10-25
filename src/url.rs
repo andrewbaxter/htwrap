@@ -48,6 +48,18 @@ mod test {
     }
 
     #[test]
+    fn test_uri_join_fragment() {
+        assert_eq!(
+            new_abs_url("https://a.b/c").unwrap().join("x?y#z").unwrap(),
+            new_abs_url("https://a.b/c/x?y#z").unwrap()
+        );
+        assert_eq!(
+            new_abs_url("https://a.b/c").unwrap().join(".#z").unwrap(),
+            new_abs_url("https://a.b/c#z").unwrap()
+        );
+    }
+
+    #[test]
     fn test_uri_join_new_root_path() {
         assert_eq!(new_abs_url("https://a.b").unwrap().join("/x").unwrap(), new_abs_url("https://a.b/x").unwrap());
     }
@@ -66,6 +78,15 @@ mod test {
             new_abs_url("https://a.b/c?d").unwrap().join("x?y").unwrap(),
             new_abs_url("https://a.b/c/x?y").unwrap()
         );
+    }
+
+    #[test]
+    fn test_new_abs_url_rejects_degenerate() {
+        assert!(matches!(new_abs_url("://:"), Err(Error::MissingSchemeOrAuthority)));
+        assert!(matches!(new_abs_url("-://a.b"), Err(Error::MissingSchemeOrAuthority)));
+        assert!(matches!(new_abs_url("https://"), Err(_)));
+        assert!(matches!(new_abs_url("/a/b"), Err(Error::MissingSchemeOrAuthority)));
+        assert!(new_abs_url("https://a.b").is_ok());
     }
 
     #[test]
@@ -147,6 +168,10 @@ impl UriJoin for Uri {
         }
 
         // Relative
+        let (other, other_fragment) = match other.split_once('#') {
+            Some((o, f)) => (o, Some(f)),
+            None => (other, None),
+        };
         let (other_path, other_query) = match other.split_once('?') {
             Some((p, q)) => (p, Some(q)),
             None => (other, None),
@@ -188,6 +213,10 @@ impl UriJoin for Uri {
         if let Some(query) = other_query {
             new_path_and_query.push('?');
             new_path_and_query.push_str(query);
+        }
+        if let Some(fragment) = other_fragment {
+            new_path_and_query.push('#');
+            new_path_and_query.push_str(fragment);
         }
         parts.path_and_query = Some(PathAndQuery::from_str(&new_path_and_query).map_err(Error::Parse)?);
         return Uri::from_parts(parts).map_err(Error::Parts);
@@ -260,7 +289,11 @@ fn has_scheme(s: &str) -> bool {
 pub fn new_abs_url(raw: impl AsRef<str>) -> Result<Uri, Error> {
     let raw = raw.as_ref();
     let out = Uri::from_str(raw).map_err(Error::Parse)?;
-    if out.scheme().is_none() || out.authority().is_none() {
+
+    // The http crate accepts degenerate urls like `://:` or `-://x` with empty or
+    // non-RFC schemes and empty hosts; use the same scheme check as `join` so the two
+    // agree on what's absolute
+    if !has_scheme(raw) || out.host().map(|h| h.is_empty()).unwrap_or(true) {
         return Err(Error::MissingSchemeOrAuthority);
     }
     return Ok(out);

@@ -35,7 +35,8 @@ impl AuthTokenHash {
     }
 
     pub fn from_hex(s: &str) -> Option<Self> {
-        if s.len() != 64 {
+        // `from_str_radix` accepts a leading sign, so check characters explicitly
+        if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let mut out = [0u8; 32];

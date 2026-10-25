@@ -49,3 +49,16 @@ There are helper methods that combine 2 and 3 above:
 Various interfaces of popular libraries weren't type safe and made various edge case custom behaviors hard or impossible to implement. The implementations were large and internally tightly coupled, and the maintainers weren't amenable to uncommon use cases.
 
 This library is primarily for my own consumption, but I'd like it to be useful to other people with a similar vision (composable, minimal abstraction, minimal generic usage, minimal macro usage).
+
+## Testing
+
+`cargo test` runs unit, integration and property (proptest) tests. Property test
+failures are recorded in `proptest-regressions/` and replayed on later runs.
+
+Coverage-guided fuzzing of the parsers (`Forwarded`/`X-Forwarded-*`, `Range`,
+url joining) lives in `fuzz/` and needs a nightly toolchain and `cargo-fuzz`:
+
+```
+cargo +nightly fuzz list
+cargo +nightly fuzz run forwarded -- -max_total_time=300
+```

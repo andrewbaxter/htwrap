@@ -220,6 +220,25 @@ fn x_forwarded_single_proto_multi_for() {
 }
 
 #[test]
+fn quoted_separators_and_escapes() {
+    let v = HeaderValue::from_static("for=\"[::1]:5\"; host=\"a;b,c\"; path=\"q\\\"x\\\\y\", for=1.2.3.4");
+    let hops = parse_forwarded(&v).unwrap();
+    assert_eq!(hops.len(), 2);
+    assert_eq!(hops[0].for_, Some(Node::new(ip("::1"), Some(5))));
+    assert_eq!(hops[0].host.as_deref(), Some(b"a;b,c" as &[u8]));
+    assert_eq!(hops[0].path.as_deref(), Some(b"q\"x\\y" as &[u8]));
+    assert_eq!(hops[1].for_, Some(Node::new(ip("1.2.3.4"), None)));
+}
+
+#[test]
+fn xff_bare_ipv6() {
+    assert_eq!(
+        parse_forwarded_for(&HeaderValue::from_static("2001:db8::1, ::1")).unwrap(),
+        vec![Node::new(ip("2001:db8::1"), None), Node::new(ip("::1"), None)]
+    );
+}
+
+#[test]
 fn xff_trim_and_ports() {
     assert_eq!(
         parse_forwarded_for(&HeaderValue::from_static("1.2.3.4, 5.6.7.8:99 ,[::1]:7")).unwrap(),

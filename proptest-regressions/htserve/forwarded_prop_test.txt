@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c6636e8a041824d55de2175f6f221651231a2cd41b79c1323fbdbe177b1c2d08 # shrinks to hops = [ForwardedHop { for_: None, host: None, path: Some([44]), proto: None }]
+cc 4903c2734322d8f78f167f4cc51992b31038fe8c0e7d31a62d1fa5bf7ad73fd7 # shrinks to hops = [ForwardedHop { for_: None, host: None, path: Some([44]), proto: None }]

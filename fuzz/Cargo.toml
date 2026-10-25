@@ -1,0 +1,43 @@
+[package]
+name = "htwrap-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+http = "1"
+
+[dependencies.htwrap]
+path = ".."
+
+[[bin]]
+name = "forwarded"
+path = "fuzz_targets/forwarded.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x_forwarded"
+path = "fuzz_targets/x_forwarded.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ranges"
+path = "fuzz_targets/ranges.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url_join"
+path = "fuzz_targets/url_join.rs"
+test = false
+doc = false
+bench = false

@@ -287,53 +287,114 @@ pub fn parse_all_forwarded<'a>(headers: &'a HeaderMap) -> Result<Forwarded<'a>, 
     return Ok(out);
 }
 
+/// Split on `sep`, ignoring separators inside quoted strings.
+fn split_unquoted(v: &[u8], sep: u8) -> Vec<&[u8]> {
+    let mut out = vec![];
+    let mut start = 0;
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < v.len() {
+        match v[i] {
+            b'\\' if in_quote => {
+                i += 1;
+            },
+            b'"' => {
+                in_quote = !in_quote;
+            },
+            b if b == sep && !in_quote => {
+                out.push(&v[start .. i]);
+                start = i + 1;
+            },
+            _ => { },
+        }
+        i += 1;
+    }
+    out.push(&v[start..]);
+    return out;
+}
+
+/// Remove quotes and unescape a parameter value. Unquoted values are accepted
+/// as-is, even where the RFC requires quotes.
+fn unquote(v: &[u8]) -> Cow<'_, [u8]> {
+    let v = v.trim_ascii();
+    let Some(inner) = v.strip_prefix(b"\"") else {
+        return Cow::Borrowed(v);
+    };
+
+    // Anything after the closing quote is ignored; a missing closing quote is
+    // tolerated
+    let mut end = inner.len();
+    let mut i = 0;
+    while i < inner.len() {
+        match inner[i] {
+            b'\\' => i += 1,
+            b'"' => {
+                end = i;
+                break;
+            },
+            _ => { },
+        }
+        i += 1;
+    }
+    let inner = &inner[..end];
+    if !inner.contains(&b'\\') {
+        return Cow::Borrowed(inner);
+    }
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            i += 1;
+        }
+        out.push(inner[i]);
+        i += 1;
+    }
+    return Cow::Owned(out);
+}
+
 /// Parse a `Forwarded` header value.
 pub fn parse_forwarded<'a>(v: &'a HeaderValue) -> Result<Forwarded<'a>, Error> {
     let mut out = vec![];
-    for hop in v.as_bytes().split(|x| *x == b',') {
+    for hop in split_unquoted(v.as_bytes(), b',') {
         let mut r#for = None;
         let mut proto = None;
         let mut host = None;
         let mut path = None;
-        for kv in hop.split(|x| *x == b';') {
+        for kv in split_unquoted(hop, b';') {
             let kv = kv.trim_ascii();
             if kv.is_empty() {
                 continue;
             }
             let mut kv_splits = kv.splitn(2, |x| *x == b'=');
-            let k = kv_splits.next().unwrap().to_ascii_lowercase();
-            let Some(mut v) = kv_splits.next() else {
+            let k = kv_splits.next().unwrap().trim_ascii().to_ascii_lowercase();
+            let Some(v) = kv_splits.next() else {
                 return Err(Error::InvalidPair(String::from_utf8_lossy(kv).into_owned()));
             };
-            if let Some(v1) = v.strip_prefix(b"\"") {
-                if let Some(v1) = v1.strip_suffix(b"\"") {
-                    v = v1;
-                }
-            }
+            let v = unquote(v);
             match k.as_slice() {
                 b"for" => {
                     if r#for.is_some() {
                         return Err(Error::Repeated("for"));
                     }
-                    r#for = Some(parse_node(utf8("Forwarded for", v)?)?);
+                    r#for = Some(parse_node(utf8("Forwarded for", &v)?)?);
                 },
                 b"proto" => {
                     if proto.is_some() {
                         return Err(Error::Repeated("proto"));
                     }
-                    proto = Some(Cow::Borrowed(v));
+                    proto = Some(v);
                 },
                 b"host" => {
                     if host.is_some() {
                         return Err(Error::Repeated("host"));
                     }
-                    host = Some(Cow::Borrowed(v));
+                    host = Some(v);
                 },
                 b"path" => {
                     if path.is_some() {
                         return Err(Error::Repeated("path"));
                     }
-                    path = Some(Cow::Borrowed(v));
+                    path = Some(v);
                 },
                 _ => { },
             }
@@ -369,6 +430,9 @@ pub fn parse_node(v: &str) -> Result<Node, Error> {
             p => Some(p.strip_prefix(':').ok_or_else(err)?),
         };
         (ip, port)
+    } else if v.matches(':').count() > 1 {
+        // Bare ipv6 (as written by common proxies in `X-Forwarded-For`), can't have a port
+        (v, None)
     } else {
         match v.split_once(':') {
             Some((ip, port)) => (ip, Some(port)),

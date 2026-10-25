@@ -1,7 +1,10 @@
 pub mod auth;
+mod auth_prop_test;
 pub mod forwarded;
+mod forwarded_prop_test;
 mod forwarded_test;
 pub mod handler;
 mod handler_test;
 pub mod responses;
+mod responses_prop_test;
 pub mod viserr;
