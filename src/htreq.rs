@@ -156,8 +156,13 @@ fn build_request(method: &str, url: &Uri, headers: &HeaderMap, body: Vec<u8>) ->
 /// request is in flight. If a request fails or a response body isn't consumed the
 /// connection is dropped and further use returns `Error::ConnectionLost`.
 pub struct Conn<B: ReqBody = Full<Bytes>> {
-    inner: Option<ConnInner<B>>,
-    tls: bool,
+    /// The hyper connection halves. `None` once the connection has been lost. Exposed
+    /// for uses the helpers don't cover (proxying, cloning an HTTP/2 `SendRequest`,
+    /// etc). If you take it out you're responsible for driving `bg`.
+    pub inner: Option<ConnInner<B>>,
+    /// Whether the transport is encrypted; used to pick the default scheme for
+    /// relative urls on HTTP/2.
+    pub tls: bool,
 }
 
 impl<B: ReqBody> Conn<B> {
@@ -367,7 +372,9 @@ pub enum ConnectErrorKind {
     Timeout,
 }
 
-enum ConnInner<B: ReqBody> {
+/// The protocol-specific hyper connection halves. `send` issues requests; `bg`
+/// must be polled for the connection to make progress.
+pub enum ConnInner<B: ReqBody> {
     Http1 {
         send: http1::SendRequest<B>,
         bg: http1::Connection<Io, B>,
@@ -380,21 +387,23 @@ enum ConnInner<B: ReqBody> {
 
 impl<B: ReqBody> ConnInner<B> {
     /// Drive the connection's background task. Resolves when the connection ends.
-    async fn drive(&mut self) -> Result<(), hyper::Error> {
+    pub async fn drive(&mut self) -> Result<(), hyper::Error> {
         match self {
             ConnInner::Http1 { bg, .. } => return bg.await,
             ConnInner::Http2 { bg, .. } => return bg.await,
         }
     }
 
-    fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         match self {
             ConnInner::Http1 { send, .. } => return send.is_closed(),
             ConnInner::Http2 { send, .. } => return send.is_closed(),
         }
     }
 
-    fn send_request(
+    /// Issue a request. The returned future doesn't borrow `self`, so `drive` can be
+    /// polled concurrently.
+    pub fn send_request(
         &mut self,
         req: Request<B>,
     ) -> Pin<Box<dyn Send + std::future::Future<Output = Result<Response<Incoming>, hyper::Error>>>> {
@@ -404,7 +413,7 @@ impl<B: ReqBody> ConnInner<B> {
         }
     }
 
-    fn version(&self) -> Version {
+    pub fn version(&self) -> Version {
         match self {
             ConnInner::Http1 { .. } => return Version::HTTP_11,
             ConnInner::Http2 { .. } => return Version::HTTP_2,
@@ -630,7 +639,8 @@ impl std::fmt::Display for Host {
     }
 }
 
-type Io = TokioIo<IoStream>;
+/// The transport type as seen by hyper.
+pub type Io = TokioIo<IoStream>;
 
 /// The boxed transport type used by `Conn`.
 pub type IoStream = Pin<Box<dyn AsyncStream>>;

@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc c6636e8a041824d55de2175f6f221651231a2cd41b79c1323fbdbe177b1c2d08 # shrinks to hops = [ForwardedHop { for_: None, host: None, path: Some([44]), proto: None }]
 cc 4903c2734322d8f78f167f4cc51992b31038fe8c0e7d31a62d1fa5bf7ad73fd7 # shrinks to hops = [ForwardedHop { for_: None, host: None, path: Some([44]), proto: None }]
+cc 3b2a0aaa026c2a9394f3efb1b99d65d70793f11f8c4c4387b4520b1d9c17b941 # shrinks to hops = [ForwardedHop { for_: None, host: None, path: None, proto: None }, ForwardedHop { for_: Some(Node { name: Ip(10.0.0.0), port: None }), host: None, path: None, proto: None }], peer = 0.0.0.0, trusted_peer = true

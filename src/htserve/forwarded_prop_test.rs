@@ -203,10 +203,10 @@ proptest!{
 
         prop_assert_eq!(t, &hops[hops.len() - t.len()..]);
 
-        // Every hop except the first was written by a trusted proxy (the `for` of the hop
-        // before it is trusted)
+        // Every hop except the last was written by the proxy named in the following
+        // hop's `for`, which must be trusted
         for i in 1 .. t.len() {
-            let ip = t[i - 1].for_.as_ref().and_then(|n| n.ip()).unwrap();
+            let ip = t[i].for_.as_ref().and_then(|n| n.ip()).unwrap();
             prop_assert!(trusted(ip));
         }
 
