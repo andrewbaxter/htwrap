@@ -1,10 +1,6 @@
 use {
-    crate::{
-        constants::HEADER_BEARER_PREFIX,
-        url::IpUrl,
-    },
+    crate::constants::HEADER_BEARER_PREFIX,
     flowcontrol::shed,
-    futures::future::join_all,
     hickory_resolver::{
         config::LookupIpStrategy,
         proto::{
@@ -23,38 +19,47 @@ use {
             AUTHORIZATION,
             HOST,
         },
+        uri::{
+            Authority,
+            PathAndQuery,
+            Scheme,
+        },
         HeaderValue,
+        Version,
     },
     http_body_util::{
         BodyExt,
         Full,
+        LengthLimitError,
         Limited,
     },
     hyper::{
-        body::Bytes,
-        client::conn::http1::{
-            Connection,
-            SendRequest,
+        body::{
+            Bytes,
+            Incoming,
+        },
+        client::conn::{
+            http1,
+            http2,
         },
         HeaderMap,
         Request,
+        Response,
         StatusCode,
         Uri,
     },
-    hyper_rustls::{
-        ConfigBuilderExt,
-        FixedServerNameResolver,
-        HttpsConnectorBuilder,
+    hyper_util::rt::{
+        TokioExecutor,
+        TokioIo,
     },
     loga::{
         ea,
         DebugDisplay,
         Log,
-        ResultContext,
     },
     rand::{
-        seq::SliceRandom,
         rng,
+        seq::SliceRandom,
     },
     rustls::{
         pki_types::ServerName,
@@ -65,43 +70,221 @@ use {
         Serialize,
     },
     std::{
-        collections::HashMap,
+        fmt::Display,
         net::{
             IpAddr,
             Ipv4Addr,
             Ipv6Addr,
+            SocketAddr,
+        },
+        pin::{
+            pin,
+            Pin,
         },
         str::FromStr,
-        sync::LazyLock,
+        sync::{
+            Arc,
+            LazyLock,
+        },
         time::Duration,
     },
     tokio::{
         io::{
+            AsyncRead,
             AsyncWrite,
             AsyncWriteExt,
         },
-        join,
+        net::TcpStream,
         select,
-        sync::mpsc::{
-            self,
-            channel,
+        time::{
+            sleep,
+            timeout,
         },
-        time::sleep,
     },
-    tower_service::Service,
+    tokio_rustls::TlsConnector,
 };
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The bounds hyper requires of a request body type, bundled. Implemented for
+/// anything that satisfies them (ex: `Full<Bytes>`, `BoxBody<Bytes, E>`).
+pub trait ReqBody: 'static + Send + Unpin + http_body::Body<Data: Send, Error: Into<BoxError>> { }
+
+impl<T: 'static + Send + Unpin + http_body::Body<Data: Send, Error: Into<BoxError>>> ReqBody for T { }
+
+/// Which stage of a request timed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Resolve,
+    Connect,
+    ReadHeaders,
+    ReadBody,
+    /// No body data arrived within `Limits::read_idle_time` while streaming.
+    ReadBodyIdle,
+}
+
+impl Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stage::Resolve => "resolving host".fmt(f),
+            Stage::Connect => "connecting".fmt(f),
+            Stage::ReadHeaders => "sending request and reading response headers".fmt(f),
+            Stage::ReadBody => "reading response body".fmt(f),
+            Stage::ReadBodyIdle => "waiting for response body data".fmt(f),
+        }
+    }
+}
+
+/// Why connecting to a single address failed.
+#[derive(Debug)]
+pub enum ConnectErrorKind {
+    Timeout,
+    /// TCP or TLS error.
+    Io(std::io::Error),
+    /// The HTTP handshake failed after the transport was established.
+    Handshake(hyper::Error),
+}
+
+#[derive(Debug)]
+pub struct ConnectError {
+    pub addr: SocketAddr,
+    pub kind: ConnectErrorKind,
+}
+
+impl Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: ", self.addr)?;
+        match &self.kind {
+            ConnectErrorKind::Timeout => "timeout".fmt(f),
+            ConnectErrorKind::Io(e) => e.fmt(f),
+            ConnectErrorKind::Handshake(e) => write!(f, "http handshake failed: {}", e),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            ConnectErrorKind::Timeout => None,
+            ConnectErrorKind::Io(e) => Some(e),
+            ConnectErrorKind::Handshake(e) => Some(e),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// The url is missing a scheme or host, or has an unsupported scheme.
+    Url {
+        url: String,
+        reason: String,
+    },
+    /// The host name isn't a valid TLS server name.
+    ServerName(rustls::pki_types::InvalidDnsNameError),
+    /// Couldn't create the system DNS resolver.
+    ResolverConfig(Arc<dyn std::error::Error + Send + Sync>),
+    Resolve(hickory_resolver::net::NetError),
+    /// Resolution succeeded but produced no addresses.
+    NoAddresses,
+    /// Every address failed; one entry per attempted address.
+    Connect(Vec<ConnectError>),
+    Timeout(Stage),
+    /// The connection was previously consumed by a failed request or an unconsumed
+    /// response body.
+    ConnectionLost,
+    /// The connection's background task ended while a request was in progress.
+    ConnectionClosed(Option<hyper::Error>),
+    /// The request couldn't be sent on this connection as constructed (for example a
+    /// relative url on an HTTP/2 connection, or an invalid header value).
+    InvalidRequest(String),
+    Http(hyper::Error),
+    /// A non-2xx response from the server (only returned from the `send_simple`
+    /// family, `send` returns all statuses).
+    Status {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    },
+    /// The body exceeded `Limits::read_body_size`.
+    BodyTooLarge(usize),
+    /// Error writing to the output in `receive_stream`.
+    Io(std::io::Error),
+    Utf8(std::string::FromUtf8Error),
+    Json(serde_json::Error),
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Url { url, reason } => write!(f, "Invalid url [{}]: {}", url, reason),
+            Error::ServerName(e) => write!(f, "Invalid TLS server name: {}", e),
+            Error::ResolverConfig(e) => write!(f, "Error setting up DNS resolver: {}", e),
+            Error::Resolve(e) => write!(f, "Error resolving host: {}", e),
+            Error::NoAddresses => "No addresses found for host".fmt(f),
+            Error::Connect(errs) => {
+                "Unable to connect to any address:".fmt(f)?;
+                for e in errs {
+                    write!(f, " [{}]", e)?;
+                }
+                return Ok(());
+            },
+            Error::Timeout(stage) => write!(f, "Timeout while {}", stage),
+            Error::ConnectionLost => "Connection already lost".fmt(f),
+            Error::ConnectionClosed(None) => "Connection closed during request".fmt(f),
+            Error::ConnectionClosed(Some(e)) => write!(f, "Connection failed during request: {}", e),
+            Error::InvalidRequest(e) => write!(f, "Invalid request: {}", e),
+            Error::Http(e) => write!(f, "HTTP error: {}", e),
+            Error::Status { status, body, .. } => {
+                write!(f, "Server returned status {}: {}", status, String::from_utf8_lossy(body))
+            },
+            Error::BodyTooLarge(limit) => write!(f, "Response body exceeded size limit of {} bytes", limit),
+            Error::Io(e) => write!(f, "IO error: {}", e),
+            Error::Utf8(e) => write!(f, "Response isn't valid UTF-8: {}", e),
+            Error::Json(e) => write!(f, "Error deserializing response JSON: {}", e),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::ServerName(e) => Some(e),
+            Error::ResolverConfig(e) => Some(e.as_ref()),
+            Error::Resolve(e) => Some(e),
+            Error::ConnectionClosed(Some(e)) => Some(e),
+            Error::Http(e) => Some(e),
+            Error::Io(e) => Some(e),
+            Error::Utf8(e) => Some(e),
+            Error::Json(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl Error {
+    /// The HTTP status, if this error is a `Status` error.
+    pub fn status(&self) -> Option<StatusCode> {
+        match self {
+            Error::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Limits {
     /// Maximum time to resolve host names to IPs
     pub resolve_time: Duration,
-    /// Maximum time to open tcp connection
+    /// Maximum time to open a tcp connection and complete the TLS handshake, per
+    /// address attempted
     pub connect_time: Duration,
     /// Maximum time to send message and receive headers
     pub read_header_time: Duration,
-    /// Maximum time to read full body
+    /// Maximum time to read full body (`receive`)
     pub read_body_time: Duration,
-    /// Maximum size of body to read
+    /// Maximum time between body frames when streaming (`receive_stream`)
+    pub read_idle_time: Duration,
+    /// Maximum size of body to read (`receive`)
     pub read_body_size: usize,
 }
 
@@ -112,6 +295,7 @@ impl Default for Limits {
             connect_time: Duration::from_secs(10),
             read_header_time: Duration::from_secs(10),
             read_body_time: Duration::from_secs(30),
+            read_idle_time: Duration::from_secs(30),
             read_body_size: 16 * 1024 * 1024,
         };
     }
@@ -121,35 +305,42 @@ impl Limits {
     pub fn with_resolve_time(self, time: Duration) -> Self {
         return Self {
             resolve_time: time,
-            ..Default::default()
+            ..self
         };
     }
 
     pub fn with_connect_time(self, time: Duration) -> Self {
         return Self {
             connect_time: time,
-            ..Default::default()
+            ..self
         };
     }
 
     pub fn with_read_header_time(self, time: Duration) -> Self {
         return Self {
             read_header_time: time,
-            ..Default::default()
+            ..self
         };
     }
 
     pub fn with_read_body_time(self, time: Duration) -> Self {
         return Self {
             read_body_time: time,
-            ..Default::default()
+            ..self
+        };
+    }
+
+    pub fn with_read_idle_time(self, time: Duration) -> Self {
+        return Self {
+            read_idle_time: time,
+            ..self
         };
     }
 
     pub fn with_read_body_size(self, size: usize) -> Self {
         return Self {
             read_body_size: size,
-            ..Default::default()
+            ..self
         };
     }
 }
@@ -157,45 +348,125 @@ impl Limits {
 /// Get a once-initialized rustls native roots client config, avoiding scanning the
 /// filesystem multiple times.
 pub fn default_tls() -> rustls::ClientConfig {
-    static S: LazyLock<rustls::ClientConfig> =
-        LazyLock::new(
-            || ClientConfig::builder_with_provider(crate::tls::crypto_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_native_roots()
-                .context("Error loading native roots")
-                .unwrap()
-                .with_no_client_auth(),
-        );
+    static S: LazyLock<rustls::ClientConfig> = LazyLock::new(|| {
+        let mut store = rustls::RootCertStore::empty();
+        for c in rustls_native_certs::load_native_certs().certs {
+            // Skip individual unparseable certs rather than failing entirely
+            _ = store.add(c);
+        }
+        ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(store)
+            .with_no_client_auth()
+    });
     return S.clone();
 }
 
-/// This is a light wrapper around a connection to allow mut-ref access rather than
-/// moving.
-pub struct Conn<B: 'static + http_body::Body = Full<Bytes>> {
-    pub inner: Option<
-        (
-            SendRequest<B>,
-            Connection<hyper_rustls::MaybeHttpsStream<hyper_util::rt::tokio::TokioIo<tokio::net::TcpStream>>, B>,
-        ),
-    >,
+/// Any transport usable as the underlying stream of a `Conn`.
+pub trait AsyncStream: AsyncRead + AsyncWrite + Send { }
+
+impl<T: AsyncRead + AsyncWrite + Send + ?Sized> AsyncStream for T { }
+
+/// The boxed transport type used by `Conn`.
+pub type IoStream = Pin<Box<dyn AsyncStream>>;
+type Io = TokioIo<IoStream>;
+
+enum ConnInner<B: ReqBody> {
+    Http1 {
+        send: http1::SendRequest<B>,
+        bg: http1::Connection<Io, B>,
+    },
+    Http2 {
+        send: http2::SendRequest<B>,
+        bg: http2::Connection<Io, B, TokioExecutor>,
+    },
 }
 
-impl<B: 'static + http_body::Body> Conn<B> {
-    /// For typical use cases you'll want to use `connect()` to create a `Conn`, but if
-    /// you're setting up the connection manually you can use this to produce a `Conn`
-    /// object.  This takes the return of `hyper::client::conn::http1::handshake`.
-    pub fn new(
-        c:
-            (
-                SendRequest<B>,
-                Connection<
-                    hyper_rustls::MaybeHttpsStream<hyper_util::rt::tokio::TokioIo<tokio::net::TcpStream>>,
-                    B,
-                >,
-            ),
-    ) -> Self {
-        return Conn { inner: Some(c) };
+impl<B: ReqBody> ConnInner<B> {
+    /// Drive the connection's background task. Resolves when the connection ends.
+    async fn drive(&mut self) -> Result<(), hyper::Error> {
+        match self {
+            ConnInner::Http1 { bg, .. } => return bg.await,
+            ConnInner::Http2 { bg, .. } => return bg.await,
+        }
+    }
+
+    fn send_request(
+        &mut self,
+        req: Request<B>,
+    ) -> Pin<Box<dyn Send + std::future::Future<Output = Result<Response<Incoming>, hyper::Error>>>> {
+        match self {
+            ConnInner::Http1 { send, .. } => return Box::pin(send.send_request(req)),
+            ConnInner::Http2 { send, .. } => return Box::pin(send.send_request(req)),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            ConnInner::Http1 { send, .. } => return send.is_closed(),
+            ConnInner::Http2 { send, .. } => return send.is_closed(),
+        }
+    }
+
+    fn version(&self) -> Version {
+        match self {
+            ConnInner::Http1 { .. } => return Version::HTTP_11,
+            ConnInner::Http2 { .. } => return Version::HTTP_2,
+        }
+    }
+}
+
+/// A client connection. Requests are sent on it sequentially via `send` and
+/// friends (which take `&mut Conn`); the hyper background task is driven while a
+/// request is in flight. If a request fails or a response body isn't consumed the
+/// connection is dropped and further use returns `Error::ConnectionLost`.
+pub struct Conn<B: ReqBody = Full<Bytes>> {
+    inner: Option<ConnInner<B>>,
+    tls: bool,
+}
+
+impl<B: ReqBody> Conn<B> {
+    /// Perform an HTTP handshake over an arbitrary already-established transport (a
+    /// unix socket, an in-memory pipe, a custom TLS stream, etc). `http2` selects the
+    /// protocol; this is normally decided by ALPN or prior knowledge. `tls` indicates
+    /// whether the transport is encrypted and is only used to pick the default scheme
+    /// when an HTTP/2 request has a relative url.
+    pub async fn handshake(io: impl AsyncStream + 'static, http2: bool, tls: bool) -> Result<Self, hyper::Error> {
+        let io: Io = TokioIo::new(Box::pin(io));
+        let inner = if http2 {
+            let (send, bg) = http2::handshake(TokioExecutor::new(), io).await?;
+            ConnInner::Http2 {
+                send: send,
+                bg: bg,
+            }
+        } else {
+            let (send, bg) = http1::handshake(io).await?;
+            ConnInner::Http1 {
+                send: send,
+                bg: bg,
+            }
+        };
+        return Ok(Conn {
+            inner: Some(inner),
+            tls: tls,
+        });
+    }
+
+    /// True if the connection has been lost (to an error or unconsumed body) or hyper
+    /// reports it closed (ex: the server disconnected during the previous request).
+    /// Note that a server closing an idle connection isn't detected until the next
+    /// request is attempted.
+    pub fn is_closed(&self) -> bool {
+        match &self.inner {
+            Some(i) => return i.is_closed(),
+            None => return true,
+        }
+    }
+
+    /// The negotiated HTTP version, or `None` if the connection has been lost.
+    pub fn version(&self) -> Option<Version> {
+        return self.inner.as_ref().map(|i| i.version());
     }
 }
 
@@ -216,45 +487,36 @@ impl std::fmt::Display for Host {
 
 /// Return the scheme, host, and numeric port from a URI. This should be simple,
 /// but it unexpectedly needs some parsing due to the Uri interface.
-pub fn uri_parts(url: &Uri) -> Result<(String, Host, u16), loga::Error> {
-    let host = url.host().context("Url is missing host")?;
+pub fn uri_parts(url: &Uri) -> Result<(String, Host, u16), Error> {
+    let err = |reason: &str| Error::Url {
+        url: url.to_string(),
+        reason: reason.to_string(),
+    };
+    let host = url.host().ok_or_else(|| err("missing host"))?;
     if host.is_empty() {
-        return Err(loga::err("Host portion of url is empty"));
+        return Err(err("host is empty"));
     }
-    let host = if host.as_bytes()[0] as char == '[' {
-        Host::Ip(
-            IpAddr::V6(
-                Ipv6Addr::from_str(
-                    &String::from_utf8(
-                        host.as_bytes()[1..]
-                            .split_last()
-                            .context("URL ipv6 missing ending ]")?
-                            .1
-                            .iter()
-                            .cloned()
-                            .collect(),
-                    ).unwrap(),
-                ).context("Invalid ipv6 address in URL")?,
-            ),
-        )
-    } else if host.as_bytes().iter().all(|b| (*b as char) == '.' || ('0' ..= '9').contains(&(*b as char))) {
-        Host::Ip(IpAddr::V4(Ipv4Addr::from_str(host).context("Invalid ipv4 address in URL")?))
+    let host = if let Some(v6) = host.strip_prefix('[') {
+        let v6 = v6.strip_suffix(']').ok_or_else(|| err("ipv6 host missing closing ]"))?;
+        Host::Ip(IpAddr::V6(Ipv6Addr::from_str(v6).map_err(|_| err("invalid ipv6 address"))?))
+    } else if let Ok(v4) = Ipv4Addr::from_str(host) {
+        Host::Ip(IpAddr::V4(v4))
     } else {
         Host::Name(host.to_string())
     };
-    let scheme = url.scheme().context("Url is missing scheme")?.to_string();
+    let scheme = url.scheme().ok_or_else(|| err("missing scheme"))?.to_string();
     let port = match url.port_u16() {
         Some(p) => p,
         None => match scheme.as_str() {
             "http" => 80,
             "https" => 443,
-            _ => return Err(loga::err("Only http/https urls are supported")),
+            _ => return Err(err("only http and https schemes are supported")),
         },
     };
     return Ok((scheme, host, port));
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct Ips {
     pub ipv4s: Vec<Ipv4Addr>,
     pub ipv6s: Vec<Ipv6Addr>,
@@ -267,33 +529,44 @@ impl Ips {
             IpAddr::V6(a) => self.ipv6s.push(a),
         }
     }
+
+    pub fn is_empty(&self) -> bool {
+        return self.ipv4s.is_empty() && self.ipv6s.is_empty();
+    }
 }
 
 impl From<IpAddr> for Ips {
     fn from(value: IpAddr) -> Self {
-        match &value {
-            IpAddr::V4(a) => return Ips {
-                ipv4s: vec![*a],
-                ipv6s: vec![],
-            },
-            IpAddr::V6(a) => return Ips {
-                ipv4s: vec![],
-                ipv6s: vec![*a],
-            },
-        }
+        let mut out = Ips::default();
+        out.push(value);
+        return out;
     }
 }
 
-/// Resolve ipv4 and ipv6 addresses for a url using hickory.
-pub async fn resolve(limits: Limits, host: &Host) -> Result<Ips, loga::Error> {
-    let mut ipv4s = vec![];
-    let mut ipv6s = vec![];
+/// The process-wide DNS resolver, built once from the system configuration
+/// (`/etc/resolv.conf` or equivalent). Use `resolve_with` to supply your own.
+pub fn default_resolver() -> Result<TokioResolver, Error> {
+    static S: LazyLock<Result<TokioResolver, Arc<dyn std::error::Error + Send + Sync>>> = LazyLock::new(|| {
+        let (config, mut options) =
+            hickory_resolver::system_conf::read_system_conf().map_err(|e| Arc::new(e) as Arc<_>)?;
+        options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        return Ok(
+            TokioResolver::builder_with_config(config, Default::default())
+                .with_options(options)
+                .build()
+                .map_err(|e| Arc::new(e) as Arc<_>)?,
+        );
+    });
+    return S.clone().map_err(Error::ResolverConfig);
+}
+
+/// Resolve ipv4 and ipv6 addresses for a host. `/etc/hosts` is consulted first,
+/// then the given resolver. Results are shuffled.
+pub async fn resolve_with(resolver: &TokioResolver, limits: Limits, host: &Host) -> Result<Ips, Error> {
+    let mut out = Ips::default();
     match host {
         Host::Ip(i) => {
-            match i {
-                IpAddr::V4(i) => ipv4s.push(*i),
-                IpAddr::V6(i) => ipv6s.push(*i),
-            };
+            out.push(*i);
         },
         Host::Name(host) => {
             let host = format!("{}.", host);
@@ -311,7 +584,7 @@ pub async fn resolve(limits: Limits, host: &Host) -> Result<Ips, loga::Error> {
                             let RData::A(rec) = &rec.data else {
                                 continue;
                             };
-                            ipv4s.push(rec.0);
+                            out.ipv4s.push(rec.0);
                             found_etc_hosts = true;
                         }
                     };
@@ -320,7 +593,7 @@ pub async fn resolve(limits: Limits, host: &Host) -> Result<Ips, loga::Error> {
                             let RData::AAAA(rec) = &rec.data else {
                                 continue;
                             };
-                            ipv6s.push(rec.0);
+                            out.ipv6s.push(rec.0);
                             found_etc_hosts = true;
                         }
                     };
@@ -329,362 +602,395 @@ pub async fn resolve(limits: Limits, host: &Host) -> Result<Ips, loga::Error> {
                     }
                 }
                 // Do actual internet search
-                let (hickory_config, mut hickory_options) =
-                    hickory_resolver
-                    ::system_conf
-                    ::read_system_conf().context("Error reading system dns resolver config for http request")?;
-                hickory_options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-                hickory_options.timeout = limits.resolve_time;
-                for ip in TokioResolver::builder_with_config(hickory_config, Default::default())
-                    .with_options(hickory_options)
-                    .build()
-                    .context("Error building dns resolver for http request")?
-                    .lookup_ip(&host)
-                    .await
-                    .context("Failed to look up lookup host ip addresses")? {
-                    match ip {
-                        std::net::IpAddr::V4(ip) => {
-                            ipv4s.push(ip);
-                        },
-                        std::net::IpAddr::V6(ip) => {
-                            ipv6s.push(ip);
-                        },
-                    }
-                };
+                let lookup =
+                    timeout(limits.resolve_time, resolver.lookup_ip(&host))
+                        .await
+                        .map_err(|_| Error::Timeout(Stage::Resolve))?
+                        .map_err(Error::Resolve)?;
+                for ip in lookup {
+                    out.push(ip);
+                }
             }
         },
     };
     {
         let mut r = rng();
-        ipv4s.shuffle(&mut r);
-        ipv6s.shuffle(&mut r);
+        out.ipv4s.shuffle(&mut r);
+        out.ipv6s.shuffle(&mut r);
     }
-    return Ok(Ips {
-        ipv4s: ipv4s,
-        ipv6s: ipv6s,
-    });
+    return Ok(out);
 }
 
-/// Create a connection to a host. This does something like "happy eyes" where ipv4
-/// and ipv6 connections are attempted in parallel with the first to succeed
-/// returned.
+/// Resolve ipv4 and ipv6 addresses for a host using the default system resolver.
+pub async fn resolve(limits: Limits, host: &Host) -> Result<Ips, Error> {
+    return resolve_with(&default_resolver()?, limits, host).await;
+}
+
+async fn connect_one<
+    B: ReqBody,
+>(
+    limits: Limits,
+    addr: SocketAddr,
+    tls: Option<(&TlsConnector, &ServerName<'static>)>,
+) -> Result<Conn<B>, ConnectError> {
+    let err = |kind| ConnectError {
+        addr: addr,
+        kind: kind,
+    };
+    let transport = async {
+        let tcp = TcpStream::connect(addr).await?;
+        match tls {
+            Some((connector, server_name)) => {
+                let stream = connector.connect(server_name.clone(), tcp).await?;
+                let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                return Ok((Box::pin(stream) as IoStream, http2, true));
+            },
+            None => {
+                return Ok((Box::pin(tcp) as IoStream, false, false));
+            },
+        }
+    };
+    let (stream, http2, is_tls) = match timeout(limits.connect_time, transport).await {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return Err(err(ConnectErrorKind::Io(e))),
+        Err(_) => return Err(err(ConnectErrorKind::Timeout)),
+    };
+    return Ok(Conn::handshake(stream, http2, is_tls).await.map_err(|e| err(ConnectErrorKind::Handshake(e)))?);
+}
+
+/// Create a connection to a host. This does something like "happy eyeballs" where
+/// ipv4 and ipv6 connections are attempted in parallel with the first to succeed
+/// returned. Within each address family, addresses are tried sequentially.
+///
+/// `scheme` must be `http` or `https`. For `https`, if `tls.alpn_protocols` is
+/// empty both `h2` and `http/1.1` are offered and the HTTP version follows the
+/// negotiation; set `alpn_protocols` yourself to constrain it (ex: only
+/// `http/1.1`). `host` is used only as the TLS server name; the `Host` header is
+/// derived from each request's url.
 pub async fn connect_ips<
-    D: hyper::body::Buf + Send,
-    E: 'static + std::error::Error + Send + Sync,
-    B: 'static + http_body::Body<Data = D, Error = E>,
+    B: ReqBody,
 >(
     limits: Limits,
     ips: Ips,
-    tls: rustls::ClientConfig,
+    mut tls: rustls::ClientConfig,
     scheme: String,
     host: Host,
     port: u16,
-) -> Result<Conn<B>, loga::Error> {
-    let mut bg = vec![];
-    let (found_tx, mut found_rx) = mpsc::channel(1);
-    for ips in [
-        ips.ipv6s.into_iter().map(|x| IpAddr::V6(x)).collect::<Vec<_>>(),
-        ips.ipv4s.into_iter().map(|x| IpAddr::V4(x)).collect::<Vec<_>>(),
-    ] {
-        bg.push({
-            let found_tx = found_tx.clone();
-            let scheme = &scheme;
-            let host = &host;
-            let tls = tls.clone();
-            async move {
-                let mut errs = vec![];
-                for ip in &ips {
-                    let connect = async {
-                        let server_name =
-                            ServerName::try_from(host.to_string())
-                                .map_err(
-                                    |e| loga::err_with(
-                                        "Invalid TLS server name",
-                                        ea!(err = e.to_string(), host = host),
-                                    ),
-                                )?;
-                        return Ok(
-                            HttpsConnectorBuilder::new()
-                                .with_tls_config(tls.clone())
-                                .https_or_http()
-                                .with_server_name_resolver(FixedServerNameResolver::new(server_name))
-                                .enable_http1()
-                                .build()
-                                .call(Uri::from_str(&format!("{}://{}:{}", scheme, ip.as_url_host(), port)).unwrap())
-                                .await
-                                .map_err(
-                                    |e| loga::err_with(
-                                        "Connection failed",
-                                        ea!(err = e.to_string(), dest_addr = ip, host = host, port = port),
-                                    ),
-                                )?,
-                        );
-                    };
-                    let res = select!{
-                        _ = sleep(limits.connect_time) => Err(loga::err("Timeout connecting")),
-                        res = connect => res,
-                    };
-                    match res {
-                        Ok(conn) => {
-                            _ =
-                                found_tx.try_send(
-                                    Conn::new(
-                                        hyper::client::conn::http1::handshake(conn)
-                                            .await
-                                            .context("Error completing http handshake")?,
-                                    ),
-                                );
-                            return Ok(());
-                        },
-                        Err(e) => {
-                            errs.push(e);
-                        },
-                    }
-                }
-                return Err(
-                    loga::agg_err_with(
-                        "Couldn't establish a connection to any ip in version set",
-                        errs,
-                        ea!(ips = ips.dbg_str()),
-                    ),
-                );
+) -> Result<Conn<B>, Error> {
+    let tls = match scheme.as_str() {
+        "http" => None,
+        "https" => {
+            if tls.alpn_protocols.is_empty() {
+                tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             }
-        });
-    }
-    let results = select!{
-        results = join_all(bg) => results,
-        found = found_rx.recv() => {
-            return Ok(found.unwrap());
-        }
+            let server_name = match &host {
+                Host::Ip(ip) => ServerName::IpAddress((*ip).into()),
+                Host::Name(name) => ServerName::try_from(name.clone()).map_err(Error::ServerName)?,
+            };
+            Some((TlsConnector::from(Arc::new(tls)), server_name))
+        },
+        _ => return Err(Error::Url {
+            url: format!("{}://{}:{}", scheme, host, port),
+            reason: "only http and https schemes are supported".to_string(),
+        }),
     };
-    if results.is_empty() {
-        return Err(loga::err("No addresses found when looking up host"));
+    if ips.is_empty() {
+        return Err(Error::NoAddresses);
     }
-    let mut failed = vec![];
-    for res in results {
-        match res {
-            Ok(_) => {
-                let found = found_rx.recv().await.unwrap();
-                return Ok(found);
+    let tls = tls.as_ref().map(|(c, n)| (c, n));
+    let lane = |ips: Vec<IpAddr>| async move {
+        let mut errs = vec![];
+        for ip in ips {
+            match connect_one(limits, SocketAddr::new(ip, port), tls).await {
+                Ok(c) => return Ok(c),
+                Err(e) => errs.push(e),
+            }
+        }
+        return Err(errs);
+    };
+    let mut lane6 = pin!(lane(ips.ipv6s.into_iter().map(IpAddr::V6).collect()));
+    let mut lane4 = pin!(lane(ips.ipv4s.into_iter().map(IpAddr::V4).collect()));
+    let mut done6 = false;
+    let mut done4 = false;
+    let mut errs = vec![];
+    loop {
+        select!{
+            res = &mut lane6,
+            if ! done6 => {
+                done6 = true;
+                match res {
+                    Ok(c) => return Ok(c),
+                    Err(e) => errs.extend(e),
+                }
             },
-            Err(e) => {
-                failed.push(e);
+            res = &mut lane4,
+            if ! done4 => {
+                done4 = true;
+                match res {
+                    Ok(c) => return Ok(c),
+                    Err(e) => errs.extend(e),
+                }
             },
+            else => break,
         }
     }
-    return Err(loga::agg_err("Unable to connect to host", failed));
+    return Err(Error::Connect(errs));
 }
 
 /// Creates a new HTTPS/HTTP connection with default settings.  `base_uri` is just
 /// used for schema, host, and port.
-pub async fn connect<
-    D: hyper::body::Buf + Send,
-    E: 'static + std::error::Error + Send + Sync,
-    B: 'static + http_body::Body<Data = D, Error = E>,
->(limits: Limits, base_url: &Uri) -> Result<Conn<B>, loga::Error> {
-    let log = &Log::new().fork(ea!(url = base_url));
-    let (scheme, host, port) = uri_parts(base_url).stack_context(log, "Incomplete url")?;
-    let ips = resolve(limits, &host).await.stack_context(log, "Error resolving ips for url")?;
-    return Ok(
-        connect_ips(limits, ips, default_tls(), scheme, host, port)
-            .await
-            .stack_context(log, "Failed to establish connection")?,
-    );
+pub async fn connect<B: ReqBody>(limits: Limits, base_url: &Uri) -> Result<Conn<B>, Error> {
+    return connect_with_tls(limits, base_url, default_tls()).await;
 }
 
 /// Like `connect` but with a specified tls config.
 pub async fn connect_with_tls<
-    D: hyper::body::Buf + Send,
-    E: 'static + std::error::Error + Send + Sync,
-    B: 'static + http_body::Body<Data = D, Error = E>,
->(limits: Limits, base_url: &Uri, tls: rustls::ClientConfig) -> Result<Conn<B>, loga::Error> {
-    let log = &Log::new().fork(ea!(url = base_url));
-    let (scheme, host, port) = uri_parts(base_url).stack_context(log, "Incomplete url")?;
-    let ips = resolve(limits, &host).await.stack_context(log, "Error resolving ips for url")?;
-    return Ok(
-        connect_ips(limits, ips, tls, scheme, host, port).await.stack_context(log, "Failed to establish connection")?,
-    );
+    B: ReqBody,
+>(limits: Limits, base_url: &Uri, tls: rustls::ClientConfig) -> Result<Conn<B>, Error> {
+    let (scheme, host, port) = uri_parts(base_url)?;
+    let ips = resolve(limits, &host).await?;
+    return connect_ips(limits, ips, tls, scheme, host, port).await;
 }
 
 #[must_use]
-pub struct ContinueSend<'a, B: 'static + http_body::Body> {
-    body: hyper::body::Incoming,
-    conn_send: SendRequest<B>,
-    conn_bg: Connection<hyper_rustls::MaybeHttpsStream<hyper_util::rt::TokioIo<tokio::net::TcpStream>>, B>,
+pub struct ContinueSend<'a, B: ReqBody> {
+    body: Incoming,
+    inner: ConnInner<B>,
     conn: &'a mut Conn<B>,
 }
 
-/// Send a request on a connection, return the header and a `ContinueSend` object
-/// to continue receiving the response body. If the body isn't consumed, the
-/// connection will be closed.
+impl<'a, B: ReqBody> ContinueSend<'a, B> {
+    /// Access the response body directly, for cases not covered by `receive` and
+    /// `receive_stream`. The connection isn't driven while you hold this, so the body
+    /// will not make progress - this is mainly useful for inspecting `Incoming` or
+    /// taking it apart. Consuming the `ContinueSend` without finishing the body loses
+    /// the connection.
+    pub fn body(&mut self) -> &mut Incoming {
+        return &mut self.body;
+    }
+}
+
+/// Default port for a scheme, used to omit redundant ports in `Host`.
+fn default_port(scheme: &Scheme) -> Option<u16> {
+    if *scheme == Scheme::HTTP {
+        return Some(80);
+    } else if *scheme == Scheme::HTTPS {
+        return Some(443);
+    } else {
+        return None;
+    }
+}
+
+/// Fix up the request for the connection's protocol: HTTP/1 wants origin-form
+/// (`/path?query`) with a `Host` header; HTTP/2 wants an absolute url.
+fn prepare_request<B>(req: &mut Request<B>, version: Version, tls: bool) -> Result<(), Error> {
+    match version {
+        Version::HTTP_2 => {
+            if req.uri().scheme().is_none() || req.uri().authority().is_none() {
+                let mut parts = req.uri().clone().into_parts();
+                if parts.scheme.is_none() {
+                    parts.scheme = Some(if tls {
+                        Scheme::HTTPS
+                    } else {
+                        Scheme::HTTP
+                    });
+                }
+                if parts.authority.is_none() {
+                    let host =
+                        req
+                            .headers()
+                            .get(HOST)
+                            .ok_or_else(
+                                || Error::InvalidRequest(
+                                    "HTTP/2 requires an absolute url or a Host header".to_string(),
+                                ),
+                            )?;
+                    parts.authority =
+                        Some(
+                            Authority::try_from(
+                                host.as_bytes(),
+                            ).map_err(|e| Error::InvalidRequest(format!("Invalid Host header: {}", e)))?,
+                        );
+                }
+                if parts.path_and_query.is_none() {
+                    parts.path_and_query = Some(PathAndQuery::from_static("/"));
+                }
+                *req.uri_mut() =
+                    Uri::from_parts(parts).map_err(|e| Error::InvalidRequest(format!("Invalid url: {}", e)))?;
+            }
+        },
+        _ => {
+            if !req.headers().contains_key(HOST) {
+                if let Some(authority) = req.uri().authority() {
+                    let host = authority.host();
+                    let host = match authority.port_u16() {
+                        Some(port) if Some(port) != req.uri().scheme().and_then(default_port) => {
+                            format!("{}:{}", host, port)
+                        },
+                        _ => host.to_string(),
+                    };
+                    req
+                        .headers_mut()
+                        .insert(
+                            HOST,
+                            HeaderValue::from_str(
+                                &host,
+                            ).map_err(|e| Error::InvalidRequest(format!("Invalid Host header: {}", e)))?,
+                        );
+                }
+            }
+            if req.uri().scheme().is_some() || req.uri().authority().is_some() {
+                let pq = req.uri().path_and_query().cloned().unwrap_or_else(|| PathAndQuery::from_static("/"));
+                *req.uri_mut() = Uri::from(pq);
+            }
+        },
+    }
+    return Ok(());
+}
+
+/// Send a request on a connection, return the status, headers and a `ContinueSend`
+/// object to continue receiving the response body. All statuses are returned
+/// (including errors, redirects, etc). If the body isn't consumed, the connection
+/// will be closed.
 pub async fn send<
     'a,
-    D: hyper::body::Buf + Send,
-    E: 'static + std::error::Error + Send + Sync,
-    B: 'static + http_body::Body<Data = D, Error = E>,
+    B: ReqBody,
 >(
     log: &Log,
     limits: Limits,
     conn: &'a mut Conn<B>,
     mut req: Request<B>,
-) -> Result<(StatusCode, HeaderMap, ContinueSend<'a, B>), loga::Error> {
-    if !req.headers().contains_key(HOST) {
-        if let Some(host) = req.uri().host() {
-            let host = HeaderValue::from_str(host).context("Error setting HOST header")?;
-            req.headers_mut().insert(HOST, host);
-        }
-    }
-    let Some((mut conn_send, mut conn_bg)) = conn.inner.take() else {
-        return Err(loga::err("Connection already lost"));
+) -> Result<(StatusCode, HeaderMap, ContinueSend<'a, B>), Error> {
+    let Some(mut inner) = conn.inner.take() else {
+        return Err(Error::ConnectionLost);
     };
+    let version = inner.version();
+    let tls = conn.tls;
+    if let Err(e) = prepare_request(&mut req, version, tls) {
+        // Request was never sent, connection is still fine
+        conn.inner = Some(inner);
+        return Err(e);
+    }
     let method = req.method().to_string();
     let url = req.uri().to_string();
-    let read = async move {
-        let work = conn_send.send_request(req);
+    let read = async {
+        let work = inner.send_request(req);
         let resp = select!{
-            _ =& mut conn_bg => {
-                return Err(loga::err("Connection failed while sending request"));
+            r = inner.drive() => {
+                return Err(Error::ConnectionClosed(r.err()));
             }
             r = work => r,
-        }.context("Error sending request")?;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        return Ok((status, headers, ContinueSend {
-            body: resp.into_body(),
-            conn_send: conn_send,
-            conn_bg: conn_bg,
-            conn: conn,
-        }));
+        }.map_err(Error::Http)?;
+        return Ok(resp);
     };
-    let (status, headers, continue_send) = select!{
+    let resp = select!{
         _ = sleep(limits.read_header_time) => {
-            return Err(loga::err("Timeout sending request and waiting for headers from server"));
+            return Err(Error::Timeout(Stage::ReadHeaders));
         }
         x = read => x ?,
     };
+    let status = resp.status();
+    let headers = resp.headers().clone();
     log.log_with(
         loga::DEBUG,
         "Receive (streamed)",
         ea!(method = method, url = url, status = status, headers = headers.dbg_str()),
     );
-    if !status.is_success() {
-        match receive(limits, continue_send).await {
-            Ok(body) => {
-                return Err(
-                    loga::err_with(
-                        "Server returned error response",
-                        ea!(status = status, body = String::from_utf8_lossy(&body)),
-                    ),
-                );
-            },
-            Err(e) => {
-                let err = loga::err_with("Server returned error response", ea!(status = status));
-                return Err(err.also(e));
-            },
-        }
-    }
-    return Ok((status, headers, continue_send));
+    return Ok((status, headers, ContinueSend {
+        body: resp.into_body(),
+        inner: inner,
+        conn: conn,
+    }));
 }
 
-/// Stream the response body (returned by `send`) to the provided writer.
+/// Stream the response body (returned by `send`) to the provided writer. There's
+/// no size limit or total deadline; `Limits::read_idle_time` bounds the gap
+/// between frames. Trailers are ignored.
 pub async fn receive_stream<
     'a,
-    D: hyper::body::Buf + Send,
-    E: 'static + std::error::Error + Send + Sync,
-    B: 'static + http_body::Body<Data = D, Error = E>,
->(mut continue_send: ContinueSend<'a, B>, mut writer: impl Unpin + AsyncWrite) -> Result<(), loga::Error> {
-    let (chan_tx, mut chan_rx) = channel(10);
-    let work_read = {
-        let continue_send = &mut continue_send;
-        async move {
-            loop {
-                let work = continue_send.body.frame();
-                let frame = match select!{
-                    _ =& mut continue_send.conn_bg => {
-                        return Err(loga::err("Connection failed while reading body"));
-                    }
-                    r = work => r,
-                } {
-                    Some(f) => {
-                        f
-                            .map_err(|e| loga::err_with("Error reading response", ea!(err = e)))?
-                            .into_data()
-                            .map_err(
-                                |e| loga::err_with("Received unexpected non-data frame", ea!(err = e.dbg_str())),
-                            )?
-                            .to_vec()
-                    },
-                    None => {
-                        break;
-                    },
-                };
-                chan_tx.send(frame).await.context("Error writing frame to channel for writer")?;
+    B: ReqBody,
+>(limits: Limits, mut continue_send: ContinueSend<'a, B>, mut writer: impl Unpin + AsyncWrite) -> Result<(), Error> {
+    loop {
+        let frame = select!{
+            _ = sleep(limits.read_idle_time) => {
+                return Err(Error::Timeout(Stage::ReadBodyIdle));
             }
-            return Ok(()) as Result<(), loga::Error>;
-        }
-    };
-    let work_write = async move {
-        while let Some(frame) = chan_rx.recv().await {
-            writer.write_all(&frame).await.context("Error sending frame to writer")?;
-        }
-        return Ok(()) as Result<(), loga::Error>;
-    };
-    let (read_res, write_res) = join!(work_read, work_write);
-    let mut errs = vec![];
-    if let Err(e) = read_res {
-        errs.push(e);
+            r = continue_send.inner.drive() => {
+                return Err(Error::ConnectionClosed(r.err()));
+            }
+            r = continue_send.body.frame() => r,
+        };
+        let Some(frame) = frame else {
+            break;
+        };
+        let frame = frame.map_err(Error::Http)?;
+        let Ok(data) = frame.into_data() else {
+            // Trailers
+            continue;
+        };
+        writer.write_all(&data).await.map_err(Error::Io)?;
     }
-    if let Err(e) = write_res {
-        errs.push(e);
-    }
-    if !errs.is_empty() {
-        return Err(loga::agg_err("Encountered errors while streaming response body", errs));
-    }
-    continue_send.conn.inner = Some((continue_send.conn_send, continue_send.conn_bg));
+    continue_send.conn.inner = Some(continue_send.inner);
     return Ok(());
 }
 
-/// Read the entire body into memory, return as a byte vec.
+/// Read the entire body into memory, return as a byte vec. Bounded by
+/// `Limits::read_body_time` and `Limits::read_body_size`.
 pub async fn receive<
     'a,
-    D: hyper::body::Buf + Send,
-    E: 'static + std::error::Error + Send + Sync,
-    B: 'static + http_body::Body<Data = D, Error = E>,
->(limits: Limits, mut continue_send: ContinueSend<'a, B>) -> Result<Vec<u8>, loga::Error> {
-    let read = async move {
-        let work = Limited::new(continue_send.body, limits.read_body_size).collect();
+    B: ReqBody,
+>(limits: Limits, mut continue_send: ContinueSend<'a, B>) -> Result<Vec<u8>, Error> {
+    let read = async {
+        let work = Limited::new(&mut continue_send.body, limits.read_body_size).collect();
         let body = select!{
-            _ =& mut continue_send.conn_bg => {
-                return Err(loga::err("Connection failed while reading body"));
+            r = continue_send.inner.drive() => {
+                return Err(Error::ConnectionClosed(r.err()));
             }
             r = work => r,
-        }.map_err(|e| loga::err_with("Error reading response", ea!(err = e)))?.to_bytes().to_vec();
-        return Ok((body, continue_send.conn_send, continue_send.conn_bg));
+        }.map_err(|e| {
+            if e.is::<LengthLimitError>() {
+                return Error::BodyTooLarge(limits.read_body_size);
+            }
+            match e.downcast::<hyper::Error>() {
+                Ok(e) => return Error::Http(*e),
+                Err(e) => return Error::InvalidRequest(format!("Unexpected body error: {}", e)),
+            }
+        })?.to_bytes().to_vec();
+        return Ok(body);
     };
-    let (body, conn_send, conn_bg) = select!{
+    let body = select!{
         _ = sleep(limits.read_body_time) => {
-            return Err(loga::err("Timeout waiting for response from server"));
+            return Err(Error::Timeout(Stage::ReadBody));
         }
         x = read => x ?,
     };
-    continue_send.conn.inner = Some((conn_send, conn_bg));
+    continue_send.conn.inner = Some(continue_send.inner);
     return Ok(body);
 }
 
-/// Send and read the response body into memory as a single call.
+/// Send and read the response body into memory as a single call. Non-2xx statuses
+/// are returned as `Error::Status`.
 pub async fn send_simple<
-    D: hyper::body::Buf + Send,
-    E: 'static + std::error::Error + Send + Sync,
-    B: 'static + http_body::Body<Data = D, Error = E>,
->(log: &Log, limits: Limits, conn: &mut Conn<B>, req: Request<B>) -> Result<Vec<u8>, loga::Error> {
-    let (code, _, continue_send) = send(log, limits, conn, req).await?;
+    B: ReqBody,
+>(log: &Log, limits: Limits, conn: &mut Conn<B>, req: Request<B>) -> Result<Vec<u8>, Error> {
+    let (status, headers, continue_send) = send(log, limits, conn, req).await?;
     let body = receive(limits, continue_send).await?;
-    if !code.is_success() {
-        return Err(
-            loga::err_with("Received invalid status in http response", ea!(body = String::from_utf8_lossy(&body))),
-        );
+    if !status.is_success() {
+        return Err(Error::Status {
+            status: status,
+            headers: headers,
+            body: body,
+        });
     }
     return Ok(body);
+}
+
+fn build_request(method: &str, url: &Uri, headers: &HeaderMap, body: Vec<u8>) -> Request<Full<Bytes>> {
+    let mut req = Request::builder().method(method).uri(url.clone()).body(Full::new(Bytes::from(body))).unwrap();
+    for (k, v) in headers {
+        req.headers_mut().append(k, v.clone());
+    }
+    return req;
 }
 
 /// Send a `POST` request, return body as `Vec<u8>`.
@@ -693,24 +999,15 @@ pub async fn post(
     limits: Limits,
     conn: &mut Conn,
     url: &Uri,
-    headers: &HashMap<String, String>,
+    headers: &HeaderMap,
     body: Vec<u8>,
-) -> Result<Vec<u8>, loga::Error> {
-    let req = Request::builder();
-    let mut req = req.method("POST").uri(url.clone());
-    for (k, v) in headers.iter() {
-        req = req.header(k, v);
-    }
+) -> Result<Vec<u8>, Error> {
     log.log_with(
         loga::DEBUG,
         "Send",
-        ea!(method = "POST", url = url, headers = req.headers_ref().dbg_str(), body = String::from_utf8_lossy(&body)),
+        ea!(method = "POST", url = url, headers = headers.dbg_str(), body = String::from_utf8_lossy(&body)),
     );
-    return Ok(
-        send_simple(log, limits, conn, req.body(Full::new(Bytes::from(body))).unwrap())
-            .await
-            .context_with("Error sending POST", ea!(url = url))?,
-    );
+    return send_simple(log, limits, conn, build_request("POST", url, headers, body)).await;
 }
 
 /// Send a JSON-serializable object and parse a JSON-deserializable object from the
@@ -722,20 +1019,21 @@ pub async fn post_json<
     limits: Limits,
     conn: &mut Conn,
     url: &Uri,
-    headers: &HashMap<String, String>,
+    headers: &HeaderMap,
     body: impl Serialize,
-) -> Result<T, loga::Error> {
-    let res = post(log, limits, conn, url, headers, serde_json::to_vec(&body).unwrap()).await?;
-    return Ok(
-        serde_json::from_slice(
-            &res,
-        ).context_with("Error deserializing response as json", ea!(url = url, body = String::from_utf8_lossy(&res)))?,
-    );
+) -> Result<T, Error> {
+    let res = post(log, limits, conn, url, headers, serde_json::to_vec(&body).map_err(Error::Json)?).await?;
+    return serde_json::from_slice(&res).map_err(Error::Json);
 }
 
-pub fn auth_token_headers(token: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    out.insert(AUTHORIZATION.to_string(), format!("{}{}", HEADER_BEARER_PREFIX, token));
+pub fn auth_token_headers(token: &str) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    out.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(
+            &format!("{}{}", HEADER_BEARER_PREFIX, token),
+        ).expect("Token has invalid header characters"),
+    );
     return out;
 }
 
@@ -745,19 +1043,9 @@ pub async fn get(
     limits: Limits,
     conn: &mut Conn,
     url: &Uri,
-    headers: &HashMap<String, String>,
-) -> Result<Vec<u8>, loga::Error> {
-    let req = Request::builder();
-    const METHOD: &'static str = "GET";
-    let mut req = req.method(METHOD).uri(url.clone());
-    for (k, v) in headers.iter() {
-        req = req.header(k, v);
-    }
-    return Ok(
-        send_simple(log, limits, conn, req.body(Full::<Bytes>::new(Bytes::new())).unwrap())
-            .await
-            .context_with("Error sending GET", ea!(url = url))?,
-    );
+    headers: &HeaderMap,
+) -> Result<Vec<u8>, Error> {
+    return send_simple(log, limits, conn, build_request("GET", url, headers, vec![])).await;
 }
 
 /// Make a GET request, return body as String.
@@ -766,37 +1054,16 @@ pub async fn get_text(
     limits: Limits,
     conn: &mut Conn,
     url: &Uri,
-    headers: &HashMap<String, String>,
-) -> Result<String, loga::Error> {
-    let body = get(log, limits, conn, url, headers).await?;
-    return Ok(
-        String::from_utf8(
-            body,
-        ).map_err(
-            |e| loga::err_with(
-                "Received data isn't valid utf-8",
-                ea!(err = e.to_string(), body = String::from_utf8_lossy(e.as_bytes())),
-            ),
-        )?,
-    );
+    headers: &HeaderMap,
+) -> Result<String, Error> {
+    return String::from_utf8(get(log, limits, conn, url, headers).await?).map_err(Error::Utf8);
 }
 
 /// Make a GET request and decode body as JSON before returning.
 pub async fn get_json<
     T: DeserializeOwned,
->(
-    log: &Log,
-    limits: Limits,
-    conn: &mut Conn,
-    url: &Uri,
-    headers: &HashMap<String, String>,
-) -> Result<T, loga::Error> {
-    let res = get(log, limits, conn, url, headers).await?;
-    return Ok(
-        serde_json::from_slice(
-            &res,
-        ).context_with("Error deserializing response as json", ea!(url = url, body = String::from_utf8_lossy(&res)))?,
-    );
+>(log: &Log, limits: Limits, conn: &mut Conn, url: &Uri, headers: &HeaderMap) -> Result<T, Error> {
+    return serde_json::from_slice(&get(log, limits, conn, url, headers).await?).map_err(Error::Json);
 }
 
 /// Make a `DELETE` request, return body as `Vec<u8>`.
@@ -805,17 +1072,22 @@ pub async fn delete(
     limits: Limits,
     conn: &mut Conn,
     url: &Uri,
-    headers: &HashMap<String, String>,
-) -> Result<Vec<u8>, loga::Error> {
-    let req = Request::builder();
-    const METHOD: &'static str = "DELETE";
-    let mut req = req.method(METHOD).uri(url.clone());
-    for (k, v) in headers.iter() {
-        req = req.header(k, v);
+    headers: &HeaderMap,
+) -> Result<Vec<u8>, Error> {
+    return send_simple(log, limits, conn, build_request("DELETE", url, headers, vec![])).await;
+}
+
+#[cfg(test)]
+mod test {
+    use {
+        super::Limits,
+        std::time::Duration,
+    };
+
+    #[test]
+    fn limits_chain() {
+        let l = Limits::default().with_connect_time(Duration::from_secs(1)).with_read_body_size(5);
+        assert_eq!(l.connect_time, Duration::from_secs(1));
+        assert_eq!(l.read_body_size, 5);
     }
-    return Ok(
-        send_simple(log, limits, conn, req.body(Full::<Bytes>::new(Bytes::new())).unwrap())
-            .await
-            .context_with("Error sending DELETE", ea!(url = url))?,
-    );
 }

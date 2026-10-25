@@ -16,35 +16,11 @@ async fn handle_req(state: Arc<State>, req: Request<Incoming>) -> Result<Respons
     return Ok(response_200());
 }
 
-let mut listener = TcpSocket::bind(&addr)?;
-while let Some((conn, _)) = listener.accept().await.ok() {
-    tokio::spawn({
-        let state = state.clone();
-        async move {
-            match async move {
-                hyper_util::server::conn::auto::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                )
-                    .serve_connection(
-                        hyper_util::rt::TokioIo::new(conn),
-                        hyper::service::service_fn(move |req| handle_req(state, req)),
-                    )
-                    .await
-                    .map_err(
-                        |e| loga::err_with(
-                            "Error serving HTTP on connection",
-                            ea!(err = e.to_string()),
-                        ),
-                    )?;
-                return Ok(()) as Result<(), loga::Error>;
-            }.await {
-                Ok(_) => (),
-                Err(e) => {
-                    log.log_err(StandardFlag::Debug, e.context("Error serving connection"));
-                },
-            }
-        }
-    });
+let listener = TcpListener::bind(&addr).await?;
+let handler: Arc<dyn Handler<Body>> = Arc::new(my_router);
+loop {
+    let (conn, _) = listener.accept().await?;
+    root_handle_http(&log, Limits::default(), handler.clone(), conn);
 }
 ```
 
@@ -52,20 +28,21 @@ while let Some((conn, _)) = listener.accept().await.ok() {
 
 Requests are split in to three stages and there are functions for each:
 
-1. Establish a connection (`connect`).
+1. Establish a connection (`connect`, `connect_with_tls`, `connect_ips` if you resolve addresses yourself, or `Conn::handshake`).
 
-   This does address resolution including "happy eyes" for ipv4/ipv6 resolution.
+   This does address resolution including "happy eyeballs" for ipv4/ipv6 resolution. For `https`, HTTP/2 is negotiated via ALPN when the server supports it, otherwise HTTP/1.1.
 
    You can reuse this connection, or create your own connection pool. There's no connection management beyond this.
 
-2. Send a request and wait for the headers (`send`)
+2. Send a request and wait for the headers (`send`).
 3. Read the body (`receive` or `receive_stream`)
 
 There are helper methods that combine 2 and 3 above:
 
 - `send_simple`
-- `post`
-- `post_json`
+- `get`, `get_text`, `get_json`
+- `post`, `post_json`
+- `delete`
 
 ## Why
 
