@@ -1,14 +1,9 @@
 #![cfg(test)]
 
 use {
-    super::handler::{
-        Handler,
-        HandlerArgs,
-        PathRouter,
-    },
     crate::htreq::{
-        self,
         Error,
+        self,
     },
     http::{
         Response,
@@ -19,6 +14,8 @@ use {
     hyper::body::Bytes,
     loga::Log,
     rustls::{
+        DigitallySignedStruct,
+        SignatureScheme,
         client::danger::{
             HandshakeSignatureValid,
             ServerCertVerified,
@@ -30,106 +27,20 @@ use {
             ServerName,
             UnixTime,
         },
-        DigitallySignedStruct,
-        SignatureScheme,
     },
     std::{
         str::FromStr,
         sync::Arc,
     },
+    super::handler::{
+        Handler,
+        HandlerArgs,
+        PathRouter,
+    },
     tokio::net::TcpListener,
 };
 
 type Body = Full<Bytes>;
-
-struct Echo {
-    route: String,
-}
-
-#[async_trait::async_trait]
-impl Handler<Body> for Echo {
-    async fn handle(&self, args: HandlerArgs<'_>) -> Response<Body> {
-        return Response::builder()
-            .body(Body::new(Bytes::from(format!("{} {}", self.route, args.subpath))))
-            .unwrap();
-    }
-}
-
-fn router(routes: &[&str]) -> Arc<dyn Handler<Body>> {
-    let mut router = PathRouter::<Body>::default();
-    for route in routes {
-        router.insert(route, Box::new(Echo { route: route.to_string() })).unwrap();
-    }
-    return Arc::new(router);
-}
-
-async fn serve(routes: &[&str]) -> u16 {
-    let handler = router(routes);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.unwrap();
-            crate::htserve::handler::root_handle_http(&Log::new(), Default::default(), handler.clone(), stream);
-        }
-    });
-    return port;
-}
-
-async fn route(routes: &[&str], path: &str) -> Option<String> {
-    let port = serve(routes).await;
-    let url = Uri::from_str(&format!("http://127.0.0.1:{}{}", port, path)).unwrap();
-    let mut conn = htreq::connect(Default::default(), &url).await.unwrap();
-    assert_eq!(conn.version(), Some(Version::HTTP_11));
-    match htreq::get_text(&Log::new(), Default::default(), &mut conn, &url, &Default::default()).await {
-        Ok(body) => return Some(body),
-        Err(Error::Status { status, .. }) if status == 404 => return None,
-        Err(e) => panic!("Unexpected request failure: {}", e),
-    }
-}
-
-#[tokio::test]
-async fn route_exact() {
-    assert_eq!(route(&["", "/a", "/a/b"], "/a/b").await.as_deref(), Some("/a/b "));
-}
-
-#[tokio::test]
-async fn route_longest_prefix() {
-    assert_eq!(route(&["", "/a", "/a/b"], "/a/b/c/d").await.as_deref(), Some("/a/b /c/d"));
-}
-
-#[tokio::test]
-async fn route_root_fallback() {
-    assert_eq!(route(&[""], "/a/b").await.as_deref(), Some(" /a/b"));
-    assert_eq!(route(&[""], "").await.as_deref(), Some(" "));
-}
-
-#[tokio::test]
-async fn route_segment_boundary() {
-    assert_eq!(route(&["/a"], "/ab").await, None);
-    assert_eq!(route(&["/a"], "/ab/c").await, None);
-    assert_eq!(route(&["", "/a"], "/ab/c").await.as_deref(), Some(" /ab/c"));
-}
-
-#[tokio::test]
-async fn route_fall_back_past_near_miss() {
-    assert_eq!(route(&["", "/foo"], "/fop").await.as_deref(), Some(" /fop"));
-    assert_eq!(route(&["/a", "/a/bb"], "/a/b").await.as_deref(), Some("/a /b"));
-    assert_eq!(route(&["/a", "/a/b/c"], "/a/b/d").await.as_deref(), Some("/a /b/d"));
-}
-
-#[tokio::test]
-async fn route_no_match() {
-    assert_eq!(route(&["/a"], "/b").await, None);
-    assert_eq!(route(&["/a"], "").await, None);
-}
-
-#[test]
-fn route_rejects_bad_keys() {
-    let mut router = PathRouter::<Body>::default();
-    assert!(router.insert("a", Box::new(Echo { route: "a".to_string() })).is_err());
-    assert!(router.insert("/a/", Box::new(Echo { route: "/a/".to_string() })).is_err());
-}
 
 #[tokio::test]
 async fn conn_reuse_and_send_returns_errors() {
@@ -155,11 +66,62 @@ async fn conn_reuse_and_send_returns_errors() {
     assert!(!conn.is_closed());
 }
 
+#[tokio::test]
+async fn custom_transport_handshake() {
+    // Serve over an in-memory duplex to exercise Conn::handshake with a non-tcp
+    // transport
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let handler = router(&["/a"]);
+    crate::htserve::handler::root_handle_http_inner(
+        &Log::new(),
+        Default::default(),
+        false,
+        "127.0.0.1:1".parse().unwrap(),
+        server_io,
+        handler,
+    );
+    let mut conn = htreq::Conn::<Body>::handshake(client_io, false, false).await.unwrap();
+    let url = Uri::from_static("http://anything/a/b");
+    assert_eq!(
+        htreq::get_text(&Log::new(), Default::default(), &mut conn, &url, &Default::default()).await.unwrap(),
+        "/a /b"
+    );
+}
+
+struct Echo {
+    route: String,
+}
+
+#[async_trait::async_trait]
+impl Handler<Body> for Echo {
+    async fn handle(&self, args: HandlerArgs<'_>) -> Response<Body> {
+        return Response::builder()
+            .body(Body::new(Bytes::from(format!("{} {}", self.route, args.subpath))))
+            .unwrap();
+    }
+}
+
+fn insecure_tls(alpn: Vec<Vec<u8>>) -> rustls::ClientConfig {
+    let mut c =
+        rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth();
+    c.alpn_protocols = alpn;
+    return c;
+}
+
 /// Accepts any certificate - for tests only.
 #[derive(Debug)]
 struct NoVerify;
 
 impl ServerCertVerifier for NoVerify {
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        return crate::tls::crypto_provider().signature_verification_algorithms.supported_schemes();
+    }
+
     fn verify_server_cert(
         &self,
         _end_entity: &CertificateDer<'_>,
@@ -188,10 +150,82 @@ impl ServerCertVerifier for NoVerify {
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
         return Ok(HandshakeSignatureValid::assertion());
     }
+}
 
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        return crate::tls::crypto_provider().signature_verification_algorithms.supported_schemes();
+async fn route(routes: &[&str], path: &str) -> Option<String> {
+    let port = serve(routes).await;
+    let url = Uri::from_str(&format!("http://127.0.0.1:{}{}", port, path)).unwrap();
+    let mut conn = htreq::connect(Default::default(), &url).await.unwrap();
+    assert_eq!(conn.version(), Some(Version::HTTP_11));
+    match htreq::get_text(&Log::new(), Default::default(), &mut conn, &url, &Default::default()).await {
+        Ok(body) => return Some(body),
+        Err(Error::Status { status, .. }) if status == 404 => return None,
+        Err(e) => panic!("Unexpected request failure: {}", e),
     }
+}
+
+#[tokio::test]
+async fn route_exact() {
+    assert_eq!(route(&["", "/a", "/a/b"], "/a/b").await.as_deref(), Some("/a/b "));
+}
+
+#[tokio::test]
+async fn route_fall_back_past_near_miss() {
+    assert_eq!(route(&["", "/foo"], "/fop").await.as_deref(), Some(" /fop"));
+    assert_eq!(route(&["/a", "/a/bb"], "/a/b").await.as_deref(), Some("/a /b"));
+    assert_eq!(route(&["/a", "/a/b/c"], "/a/b/d").await.as_deref(), Some("/a /b/d"));
+}
+
+#[tokio::test]
+async fn route_longest_prefix() {
+    assert_eq!(route(&["", "/a", "/a/b"], "/a/b/c/d").await.as_deref(), Some("/a/b /c/d"));
+}
+
+#[tokio::test]
+async fn route_no_match() {
+    assert_eq!(route(&["/a"], "/b").await, None);
+    assert_eq!(route(&["/a"], "").await, None);
+}
+
+#[test]
+fn route_rejects_bad_keys() {
+    let mut router = PathRouter::<Body>::default();
+    assert!(router.insert("a", Box::new(Echo { route: "a".to_string() })).is_err());
+    assert!(router.insert("/a/", Box::new(Echo { route: "/a/".to_string() })).is_err());
+}
+
+#[tokio::test]
+async fn route_root_fallback() {
+    assert_eq!(route(&[""], "/a/b").await.as_deref(), Some(" /a/b"));
+    assert_eq!(route(&[""], "").await.as_deref(), Some(" "));
+}
+
+#[tokio::test]
+async fn route_segment_boundary() {
+    assert_eq!(route(&["/a"], "/ab").await, None);
+    assert_eq!(route(&["/a"], "/ab/c").await, None);
+    assert_eq!(route(&["", "/a"], "/ab/c").await.as_deref(), Some(" /ab/c"));
+}
+
+fn router(routes: &[&str]) -> Arc<dyn Handler<Body>> {
+    let mut router = PathRouter::<Body>::default();
+    for route in routes {
+        router.insert(route, Box::new(Echo { route: route.to_string() })).unwrap();
+    }
+    return Arc::new(router);
+}
+
+async fn serve(routes: &[&str]) -> u16 {
+    let handler = router(routes);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            crate::htserve::handler::root_handle_http(&Log::new(), Default::default(), handler.clone(), stream);
+        }
+    });
+    return port;
 }
 
 async fn serve_tls(routes: &[&str]) -> u16 {
@@ -222,16 +256,17 @@ async fn serve_tls(routes: &[&str]) -> u16 {
     return port;
 }
 
-fn insecure_tls(alpn: Vec<Vec<u8>>) -> rustls::ClientConfig {
-    let mut c =
-        rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify))
-            .with_no_client_auth();
-    c.alpn_protocols = alpn;
-    return c;
+#[tokio::test]
+async fn tls_http1_forced() {
+    let port = serve_tls(&["/a"]).await;
+    let url = Uri::from_str(&format!("https://localhost:{}/a/b", port)).unwrap();
+    let mut conn =
+        htreq::connect_with_tls(Default::default(), &url, insecure_tls(vec![b"http/1.1".to_vec()])).await.unwrap();
+    assert_eq!(conn.version(), Some(Version::HTTP_11));
+    assert_eq!(
+        htreq::get_text(&Log::new(), Default::default(), &mut conn, &url, &Default::default()).await.unwrap(),
+        "/a /b"
+    );
 }
 
 #[tokio::test]
@@ -258,40 +293,5 @@ async fn tls_http2() {
     assert_eq!(
         String::from_utf8(htreq::send_simple(&log, Default::default(), &mut conn, req).await.unwrap()).unwrap(),
         "/a /c"
-    );
-}
-
-#[tokio::test]
-async fn tls_http1_forced() {
-    let port = serve_tls(&["/a"]).await;
-    let url = Uri::from_str(&format!("https://localhost:{}/a/b", port)).unwrap();
-    let mut conn =
-        htreq::connect_with_tls(Default::default(), &url, insecure_tls(vec![b"http/1.1".to_vec()])).await.unwrap();
-    assert_eq!(conn.version(), Some(Version::HTTP_11));
-    assert_eq!(
-        htreq::get_text(&Log::new(), Default::default(), &mut conn, &url, &Default::default()).await.unwrap(),
-        "/a /b"
-    );
-}
-
-#[tokio::test]
-async fn custom_transport_handshake() {
-    // Serve over an in-memory duplex to exercise Conn::handshake with a non-tcp
-    // transport
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let handler = router(&["/a"]);
-    crate::htserve::handler::root_handle_http_inner(
-        &Log::new(),
-        Default::default(),
-        false,
-        "127.0.0.1:1".parse().unwrap(),
-        server_io,
-        handler,
-    );
-    let mut conn = htreq::Conn::<Body>::handshake(client_io, false, false).await.unwrap();
-    let url = Uri::from_static("http://anything/a/b");
-    assert_eq!(
-        htreq::get_text(&Log::new(), Default::default(), &mut conn, &url, &Default::default()).await.unwrap(),
-        "/a /b"
     );
 }

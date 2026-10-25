@@ -1,6 +1,54 @@
+#[cfg(test)]
+mod test {
+    use super::{
+        parse_ranges,
+        RangeError,
+    };
+
+    #[test]
+    fn ranges_basic() {
+        assert_eq!(parse_ranges("bytes=0-9", 100), Ok(vec![(0, 10)]));
+        assert_eq!(parse_ranges("bytes=10-", 100), Ok(vec![(10, 100)]));
+        assert_eq!(parse_ranges("bytes=-10", 100), Ok(vec![(90, 100)]));
+        assert_eq!(parse_ranges("bytes=0-9, 20-29", 100), Ok(vec![(0, 10), (20, 30)]));
+    }
+
+    #[test]
+    fn ranges_clamped() {
+        assert_eq!(parse_ranges("bytes=90-200", 100), Ok(vec![(90, 100)]));
+        assert_eq!(parse_ranges("bytes=-200", 100), Ok(vec![(0, 100)]));
+    }
+
+    #[test]
+    fn ranges_invalid() {
+        assert!(matches!(parse_ranges("bytes=500-100", 1000), Err(RangeError::Invalid(_))));
+        assert!(matches!(parse_ranges("bytes=-", 1000), Err(RangeError::Invalid(_))));
+        assert!(matches!(parse_ranges("bytes=-0", 1000), Err(RangeError::Invalid(_))));
+        assert!(matches!(parse_ranges("items=0-1", 1000), Err(RangeError::Invalid(_))));
+        assert!(matches!(parse_ranges("bytes=x-1", 1000), Err(RangeError::Invalid(_))));
+        let many =
+            format!("bytes={}", (0 .. 40).map(|i| format!("{}-{}", i * 2, i * 2)).collect::<Vec<_>>().join(","));
+        assert!(matches!(parse_ranges(&many, 1000), Err(RangeError::Invalid(_))));
+    }
+
+    #[test]
+    fn ranges_unsatisfiable() {
+        assert_eq!(parse_ranges("bytes=100-", 100), Err(RangeError::Unsatisfiable));
+        assert_eq!(parse_ranges("bytes=500-600", 100), Err(RangeError::Unsatisfiable));
+
+        // One satisfiable range keeps the request valid
+        assert_eq!(parse_ranges("bytes=500-600, 0-0", 100), Ok(vec![(0, 1)]));
+    }
+}
+
 use {
     futures::TryStreamExt,
     http::{
+        HeaderMap,
+        HeaderValue,
+        Response,
+        StatusCode,
+        Uri,
         header::{
             ACCEPT_RANGES,
             CACHE_CONTROL,
@@ -10,16 +58,11 @@ use {
             LOCATION,
             RANGE,
         },
-        HeaderMap,
-        HeaderValue,
-        Response,
-        StatusCode,
-        Uri,
     },
     http_body::Frame,
     http_body_util::{
-        combinators::BoxBody,
         BodyExt,
+        combinators::BoxBody,
     },
     hyper::body::Bytes,
     serde::Serialize,
@@ -32,6 +75,14 @@ use {
         },
     },
 };
+
+/// Maximum number of ranges accepted in a single request. Many small ranges are a
+/// classic amplification vector.
+pub const MAX_RANGES: usize = 32;
+
+pub fn add_header_cache_immutable(headers: &mut HeaderMap) {
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=2147483648,immutable"));
+}
 
 pub type Body = BoxBody<Bytes, std::io::Error>;
 
@@ -49,86 +100,6 @@ pub fn body_full(data: Vec<u8>) -> Body {
 
 pub fn body_json(data: impl Serialize) -> Body {
     return body_full(serde_json::to_vec(&data).unwrap());
-}
-
-pub fn response_400(message: impl ToString) -> Response<Body> {
-    return Response::builder().status(400).body(body_full(message.to_string().into_bytes())).unwrap();
-}
-
-pub fn response_200() -> Response<Body> {
-    return Response::builder().status(200).body(body_empty()).unwrap();
-}
-
-pub fn response_200_html(body: Vec<u8>) -> Response<Body> {
-    return Response::builder().status(200).header(CONTENT_TYPE, "text/html").body(body_full(body)).unwrap();
-}
-
-pub fn response_200_json(v: impl Serialize) -> Response<Body> {
-    return Response::builder().status(200).header(CONTENT_TYPE, "application/json").body(body_json(v)).unwrap();
-}
-
-pub fn response_301(url: &Uri) -> Response<Body> {
-    return Response::builder()
-        .status(StatusCode::MOVED_PERMANENTLY)
-        .header(LOCATION, url.to_string())
-        .body(body_empty())
-        .unwrap();
-}
-
-pub fn response_302(url: &Uri) -> Response<Body> {
-    return Response::builder()
-        .status(StatusCode::FOUND)
-        .header(LOCATION, url.to_string())
-        .body(body_empty())
-        .unwrap();
-}
-
-pub fn response_404() -> Response<Body> {
-    return Response::builder().status(404).body(body_empty()).unwrap();
-}
-
-pub fn response_401() -> Response<Body> {
-    return Response::builder().status(401).body(body_empty()).unwrap();
-}
-
-pub fn response_403() -> Response<Body> {
-    return Response::builder().status(403).body(body_empty()).unwrap();
-}
-
-pub fn response_416(total_len: u64) -> Response<Body> {
-    return Response::builder()
-        .status(StatusCode::RANGE_NOT_SATISFIABLE)
-        .header(CONTENT_RANGE, format!("bytes */{}", total_len))
-        .body(body_empty())
-        .unwrap();
-}
-
-pub fn response_429() -> Response<Body> {
-    return Response::builder().status(429).body(body_empty()).unwrap();
-}
-
-pub fn response_503() -> Response<Body> {
-    return Response::builder().status(503).body(body_empty()).unwrap();
-}
-
-pub fn response_503_text(message: impl ToString) -> Response<Body> {
-    return Response::builder().status(503).body(body_full(message.to_string().into_bytes())).unwrap();
-}
-
-pub fn add_header_cache_immutable(headers: &mut HeaderMap) {
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=2147483648,immutable"));
-}
-
-/// Maximum number of ranges accepted in a single request. Many small ranges are a
-/// classic amplification vector.
-pub const MAX_RANGES: usize = 32;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum RangeError {
-    /// Malformed header; respond 400.
-    Invalid(&'static str),
-    /// Well-formed but no range overlaps the resource; respond 416.
-    Unsatisfiable,
 }
 
 /// Parse a `Range` header value into `(start, end)` pairs with exclusive `end`,
@@ -186,6 +157,78 @@ pub fn parse_ranges(header: &str, total_len: u64) -> Result<Vec<(u64, u64)>, Ran
         return Err(RangeError::Unsatisfiable);
     }
     return Ok(ranges);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RangeError {
+    /// Malformed header; respond 400.
+    Invalid(&'static str),
+    /// Well-formed but no range overlaps the resource; respond 416.
+    Unsatisfiable,
+}
+
+pub fn response_200() -> Response<Body> {
+    return Response::builder().status(200).body(body_empty()).unwrap();
+}
+
+pub fn response_200_html(body: Vec<u8>) -> Response<Body> {
+    return Response::builder().status(200).header(CONTENT_TYPE, "text/html").body(body_full(body)).unwrap();
+}
+
+pub fn response_200_json(v: impl Serialize) -> Response<Body> {
+    return Response::builder().status(200).header(CONTENT_TYPE, "application/json").body(body_json(v)).unwrap();
+}
+
+pub fn response_301(url: &Uri) -> Response<Body> {
+    return Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(LOCATION, url.to_string())
+        .body(body_empty())
+        .unwrap();
+}
+
+pub fn response_302(url: &Uri) -> Response<Body> {
+    return Response::builder()
+        .status(StatusCode::FOUND)
+        .header(LOCATION, url.to_string())
+        .body(body_empty())
+        .unwrap();
+}
+
+pub fn response_400(message: impl ToString) -> Response<Body> {
+    return Response::builder().status(400).body(body_full(message.to_string().into_bytes())).unwrap();
+}
+
+pub fn response_401() -> Response<Body> {
+    return Response::builder().status(401).body(body_empty()).unwrap();
+}
+
+pub fn response_403() -> Response<Body> {
+    return Response::builder().status(403).body(body_empty()).unwrap();
+}
+
+pub fn response_404() -> Response<Body> {
+    return Response::builder().status(404).body(body_empty()).unwrap();
+}
+
+pub fn response_416(total_len: u64) -> Response<Body> {
+    return Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(CONTENT_RANGE, format!("bytes */{}", total_len))
+        .body(body_empty())
+        .unwrap();
+}
+
+pub fn response_429() -> Response<Body> {
+    return Response::builder().status(429).body(body_empty()).unwrap();
+}
+
+pub fn response_503() -> Response<Body> {
+    return Response::builder().status(503).body(body_empty()).unwrap();
+}
+
+pub fn response_503_text(message: impl ToString) -> Response<Body> {
+    return Response::builder().status(503).body(body_full(message.to_string().into_bytes())).unwrap();
 }
 
 /// Serve a file, with support for `Range` requests (single and multipart). Returns
@@ -307,48 +350,5 @@ pub async fn response_file(
                 )
                 .unwrap(),
         );
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::{
-        parse_ranges,
-        RangeError,
-    };
-
-    #[test]
-    fn ranges_basic() {
-        assert_eq!(parse_ranges("bytes=0-9", 100), Ok(vec![(0, 10)]));
-        assert_eq!(parse_ranges("bytes=10-", 100), Ok(vec![(10, 100)]));
-        assert_eq!(parse_ranges("bytes=-10", 100), Ok(vec![(90, 100)]));
-        assert_eq!(parse_ranges("bytes=0-9, 20-29", 100), Ok(vec![(0, 10), (20, 30)]));
-    }
-
-    #[test]
-    fn ranges_clamped() {
-        assert_eq!(parse_ranges("bytes=90-200", 100), Ok(vec![(90, 100)]));
-        assert_eq!(parse_ranges("bytes=-200", 100), Ok(vec![(0, 100)]));
-    }
-
-    #[test]
-    fn ranges_unsatisfiable() {
-        assert_eq!(parse_ranges("bytes=100-", 100), Err(RangeError::Unsatisfiable));
-        assert_eq!(parse_ranges("bytes=500-600", 100), Err(RangeError::Unsatisfiable));
-
-        // One satisfiable range keeps the request valid
-        assert_eq!(parse_ranges("bytes=500-600, 0-0", 100), Ok(vec![(0, 1)]));
-    }
-
-    #[test]
-    fn ranges_invalid() {
-        assert!(matches!(parse_ranges("bytes=500-100", 1000), Err(RangeError::Invalid(_))));
-        assert!(matches!(parse_ranges("bytes=-", 1000), Err(RangeError::Invalid(_))));
-        assert!(matches!(parse_ranges("bytes=-0", 1000), Err(RangeError::Invalid(_))));
-        assert!(matches!(parse_ranges("items=0-1", 1000), Err(RangeError::Invalid(_))));
-        assert!(matches!(parse_ranges("bytes=x-1", 1000), Err(RangeError::Invalid(_))));
-        let many =
-            format!("bytes={}", (0 .. 40).map(|i| format!("{}-{}", i * 2, i * 2)).collect::<Vec<_>>().join(","));
-        assert!(matches!(parse_ranges(&many, 1000), Err(RangeError::Invalid(_))));
     }
 }

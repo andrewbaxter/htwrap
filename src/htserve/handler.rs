@@ -1,14 +1,16 @@
+/// Republish for `handler` macro
+pub use async_trait;
 use {
     flowcontrol::superif,
     http::{
+        Response,
+        StatusCode,
+        Uri,
         header::HOST,
         uri::{
             Authority,
             Scheme,
         },
-        Response,
-        StatusCode,
-        Uri,
     },
     hyper::{
         body::{
@@ -24,8 +26,8 @@ use {
     },
     loga::Log,
     rustls::{
-        server::ResolvesServerCert,
         ServerConfig,
+        server::ResolvesServerCert,
     },
     std::{
         collections::HashMap,
@@ -44,45 +46,6 @@ use {
     },
     tokio_rustls::TlsAcceptor,
 };
-
-#[derive(Clone, Copy)]
-pub struct Limits {
-    /// Maximum time for a client to complete the TLS handshake after connecting.
-    pub tls_handshake_time: Duration,
-    /// Maximum time for a client to send the request headers (HTTP/1 only; HTTP/2 uses
-    /// hyper's keep-alive settings).
-    pub header_read_time: Duration,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        return Self {
-            tls_handshake_time: Duration::from_secs(10),
-            header_read_time: Duration::from_secs(30),
-        };
-    }
-}
-
-pub struct HandlerArgs<'a> {
-    pub peer_addr: SocketAddr,
-    /// Zero or more segments preceeded by `/`. Never ends with `/`. Not
-    /// percent-decoded.
-    pub subpath: &'a str,
-    /// The query string not including `?`.
-    pub query: &'a str,
-    pub url: Uri,
-    pub head: &'a http::request::Parts,
-    pub body: Incoming,
-}
-
-/// A generic http request handler trait to ease composition.
-#[async_trait::async_trait]
-pub trait Handler<O>: 'static + Send + Sync {
-    async fn handle(&self, args: HandlerArgs<'_>) -> Response<O>;
-}
-
-/// Republish for `handler` macro
-pub use async_trait;
 
 /// Build a handler from captured values and a body.
 #[macro_export]
@@ -112,6 +75,12 @@ macro_rules! handler{
     };
 }
 
+/// A generic http request handler trait to ease composition.
+#[async_trait::async_trait]
+pub trait Handler<O>: 'static + Send + Sync {
+    async fn handle(&self, args: HandlerArgs<'_>) -> Response<O>;
+}
+
 fn check_path_router_key(k: &str) -> Result<(), String> {
     if k == "" || (k.starts_with("/") && !k.ends_with("/")) {
         return Ok(());
@@ -125,16 +94,49 @@ fn check_path_router_key(k: &str) -> Result<(), String> {
     }
 }
 
-/// A minimal path-based request router using the `Handler` trait.
-pub struct PathRouter<O>(HashMap<String, Box<dyn Handler<O>>>);
+pub struct HandlerArgs<'a> {
+    pub body: Incoming,
+    pub head: &'a http::request::Parts,
+    pub peer_addr: SocketAddr,
+    /// The query string not including `?`.
+    pub query: &'a str,
+    /// Zero or more segments preceeded by `/`. Never ends with `/`. Not
+    /// percent-decoded.
+    pub subpath: &'a str,
+    pub url: Uri,
+}
 
-impl<O> Default for PathRouter<O> {
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Maximum time for a client to send the request headers (HTTP/1 only; HTTP/2 uses
+    /// hyper's keep-alive settings).
+    pub header_read_time: Duration,
+    /// Maximum time for a client to complete the TLS handshake after connecting.
+    pub tls_handshake_time: Duration,
+}
+
+impl Default for Limits {
     fn default() -> Self {
-        return Self(Default::default());
+        return Self {
+            tls_handshake_time: Duration::from_secs(10),
+            header_read_time: Duration::from_secs(30),
+        };
     }
 }
 
+/// A minimal path-based request router using the `Handler` trait.
+pub struct PathRouter<O>(HashMap<String, Box<dyn Handler<O>>>);
+
 impl<O> PathRouter<O> {
+    pub fn insert(&mut self, key: impl AsRef<str>, handler: Box<dyn Handler<O>>) -> Result<(), String> {
+        let key = key.as_ref().to_string();
+        if let Err(e) = check_path_router_key(&key) {
+            return Err(e)
+        }
+        self.0.insert(key, handler);
+        return Ok(());
+    }
+
     pub fn new(routes: HashMap<String, Box<dyn Handler<O>>>) -> Result<Self, Vec<String>> {
         let mut errors = vec![];
         for key in routes.keys() {
@@ -147,14 +149,11 @@ impl<O> PathRouter<O> {
         }
         return Ok(Self(routes));
     }
+}
 
-    pub fn insert(&mut self, key: impl AsRef<str>, handler: Box<dyn Handler<O>>) -> Result<(), String> {
-        let key = key.as_ref().to_string();
-        if let Err(e) = check_path_router_key(&key) {
-            return Err(e)
-        }
-        self.0.insert(key, handler);
-        return Ok(());
+impl<O> Default for PathRouter<O> {
+    fn default() -> Self {
+        return Self(Default::default());
     }
 }
 
@@ -181,6 +180,22 @@ impl<O: 'static + Send + Default> Handler<O> for PathRouter<O> {
             body: args.body,
         }).await;
     }
+}
+
+/// Serve plain http on a tcp connection, in a new task. Returns immediately.
+pub fn root_handle_http<
+    OD: 'static + Send + Buf,
+    OE: 'static + Send + Sync + std::error::Error,
+    O: 'static + Send + Default + http_body::Body<Data = OD, Error = OE>,
+>(log: &Log, limits: Limits, handler: Arc<dyn Handler<O>>, stream: TcpStream) {
+    let peer_addr = match stream.peer_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            log.log_err(loga::DEBUG, loga::err(e).context("Error getting connection peer address"));
+            return;
+        },
+    };
+    root_handle_http_inner(log, limits, false, peer_addr, stream, handler);
 }
 
 /// Serve http on an already-established stream (plain tcp, tls, unix socket, etc)
@@ -293,38 +308,6 @@ pub fn root_handle_http_inner<
     });
 }
 
-/// Serve plain http on a tcp connection, in a new task. Returns immediately.
-pub fn root_handle_http<
-    OD: 'static + Send + Buf,
-    OE: 'static + Send + Sync + std::error::Error,
-    O: 'static + Send + Default + http_body::Body<Data = OD, Error = OE>,
->(log: &Log, limits: Limits, handler: Arc<dyn Handler<O>>, stream: TcpStream) {
-    let peer_addr = match stream.peer_addr() {
-        Ok(a) => a,
-        Err(e) => {
-            log.log_err(loga::DEBUG, loga::err(e).context("Error getting connection peer address"));
-            return;
-        },
-    };
-    root_handle_http_inner(log, limits, false, peer_addr, stream, handler);
-}
-
-/// Build a TLS acceptor with ALPN for HTTP/2 and HTTP/1.1 and no client
-/// authentication. For other configurations (client certs, etc), build a
-/// `TlsAcceptor` yourself.
-pub fn tls_acceptor(certs: Arc<dyn ResolvesServerCert>) -> TlsAcceptor {
-    return TlsAcceptor::from(Arc::new({
-        let mut server_config =
-            ServerConfig::builder_with_provider(crate::tls::crypto_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_cert_resolver(certs);
-        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        server_config
-    }));
-}
-
 /// Serve https on a tcp connection, in a new task. Returns immediately; the TLS
 /// handshake happens in the task, bounded by `Limits::tls_handshake_time`.
 pub fn root_handle_https<
@@ -354,4 +337,20 @@ pub fn root_handle_https<
         };
         root_handle_http_inner(&log, limits, true, peer_addr, stream, handler);
     });
+}
+
+/// Build a TLS acceptor with ALPN for HTTP/2 and HTTP/1.1 and no client
+/// authentication. For other configurations (client certs, etc), build a
+/// `TlsAcceptor` yourself.
+pub fn tls_acceptor(certs: Arc<dyn ResolvesServerCert>) -> TlsAcceptor {
+    return TlsAcceptor::from(Arc::new({
+        let mut server_config =
+            ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(certs);
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        server_config
+    }));
 }

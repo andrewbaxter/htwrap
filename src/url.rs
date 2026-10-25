@@ -1,12 +1,92 @@
+#[cfg(test)]
+mod test {
+    use crate::url::{
+        Error,
+        UriJoin,
+        new_abs_url,
+    };
+
+    #[test]
+    fn test_uri_join_abs() {
+        assert_eq!(new_abs_url("https://a.b").unwrap().join("udp://c.d").unwrap(), new_abs_url("udp://c.d").unwrap());
+    }
+
+    #[test]
+    fn test_uri_join_dotdot() {
+        assert_eq!(
+            new_abs_url("https://a.b/c/d").unwrap().join("../x").unwrap(),
+            new_abs_url("https://a.b/c/x").unwrap()
+        );
+        assert_eq!(
+            new_abs_url("https://a.b/c/d").unwrap().join("../../x").unwrap(),
+            new_abs_url("https://a.b/x").unwrap()
+        );
+        assert!(matches!(new_abs_url("https://a.b/c").unwrap().join("../../x"), Err(Error::PathEscapesRoot)));
+    }
+
+    #[test]
+    fn test_uri_join_merge_path() {
+        assert_eq!(new_abs_url("https://a.b/c").unwrap().join("x").unwrap(), new_abs_url("https://a.b/c/x").unwrap());
+    }
+
+    #[test]
+    fn test_uri_join_merge_root_path() {
+        assert_eq!(new_abs_url("https://a.b/c").unwrap().join("/x").unwrap(), new_abs_url("https://a.b/x").unwrap());
+    }
+
+    #[test]
+    fn test_uri_join_new_path() {
+        assert_eq!(new_abs_url("https://a.b").unwrap().join("x").unwrap(), new_abs_url("https://a.b/x").unwrap());
+    }
+
+    #[test]
+    fn test_uri_join_new_query() {
+        assert_eq!(
+            new_abs_url("https://a.b/c").unwrap().join("x?y").unwrap(),
+            new_abs_url("https://a.b/c/x?y").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_uri_join_new_root_path() {
+        assert_eq!(new_abs_url("https://a.b").unwrap().join("/x").unwrap(), new_abs_url("https://a.b/x").unwrap());
+    }
+
+    #[test]
+    fn test_uri_join_query_with_url_is_not_abs() {
+        assert_eq!(
+            new_abs_url("https://a.b").unwrap().join("x?next=https://c.d/e").unwrap(),
+            new_abs_url("https://a.b/x?next=https://c.d/e").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_uri_join_replace_query() {
+        assert_eq!(
+            new_abs_url("https://a.b/c?d").unwrap().join("x?y").unwrap(),
+            new_abs_url("https://a.b/c/x?y").unwrap()
+        );
+    }
+
+    #[test]
+    fn test_url_strip_suffix() {
+        assert_eq!(
+            new_abs_url("https://a.b/c/d").unwrap().trim_suffix("/d").unwrap(),
+            Some(new_abs_url("https://a.b/c").unwrap())
+        );
+        assert_eq!(new_abs_url("https://a.b/c/d").unwrap().trim_suffix("/x").unwrap(), None);
+    }
+}
+
 use {
     http::{
+        Uri,
         uri::{
             InvalidUri,
             InvalidUriParts,
             Parts,
             PathAndQuery,
         },
-        Uri,
     },
     std::{
         fmt::Display,
@@ -18,46 +98,6 @@ use {
         str::FromStr,
     },
 };
-
-#[derive(Debug)]
-pub enum Error {
-    Parse(InvalidUri),
-    Parts(InvalidUriParts),
-    MissingSchemeOrAuthority,
-    /// A relative path had more `..` segments than there were path segments to remove.
-    PathEscapesRoot,
-}
-
-impl Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::Parse(e) => write!(f, "Invalid url: {}", e),
-            Error::Parts(e) => write!(f, "Invalid url: {}", e),
-            Error::MissingSchemeOrAuthority => "Url is missing scheme and/or authority".fmt(f),
-            Error::PathEscapesRoot => "Relative path has too many `..` segments".fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Parse(e) => Some(e),
-            Error::Parts(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-/// Parse a url, requiring a scheme and authority.
-pub fn new_abs_url(raw: impl AsRef<str>) -> Result<Uri, Error> {
-    let raw = raw.as_ref();
-    let out = Uri::from_str(raw).map_err(Error::Parse)?;
-    if out.scheme().is_none() || out.authority().is_none() {
-        return Err(Error::MissingSchemeOrAuthority);
-    }
-    return Ok(out);
-}
 
 pub trait IpUrl {
     /// Format the ip for use as the host portion of a url (ipv6 is bracketed).
@@ -83,21 +123,6 @@ impl IpUrl for Ipv6Addr {
     fn as_url_host(self) -> String {
         return format!("[{}]", self);
     }
-}
-
-/// True if `s` starts with `scheme://` where scheme matches RFC 3986.
-fn has_scheme(s: &str) -> bool {
-    let Some((scheme, _)) = s.split_once("://") else {
-        return false;
-    };
-    let mut chars = scheme.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    return chars.all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
 }
 
 pub trait UriJoin {
@@ -186,84 +211,57 @@ impl UriJoin for Uri {
     }
 }
 
-#[cfg(test)]
-mod test {
-    use {
-        crate::url::{
-            new_abs_url,
-            Error,
-            UriJoin,
-        },
+#[derive(Debug)]
+pub enum Error {
+    MissingSchemeOrAuthority,
+    Parse(InvalidUri),
+    Parts(InvalidUriParts),
+    /// A relative path had more `..` segments than there were path segments to remove.
+    PathEscapesRoot,
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Parse(e) => write!(f, "Invalid url: {}", e),
+            Error::Parts(e) => write!(f, "Invalid url: {}", e),
+            Error::MissingSchemeOrAuthority => "Url is missing scheme and/or authority".fmt(f),
+            Error::PathEscapesRoot => "Relative path has too many `..` segments".fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Parse(e) => Some(e),
+            Error::Parts(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// True if `s` starts with `scheme://` where scheme matches RFC 3986.
+fn has_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else {
+        return false;
     };
-
-    #[test]
-    fn test_uri_join_abs() {
-        assert_eq!(new_abs_url("https://a.b").unwrap().join("udp://c.d").unwrap(), new_abs_url("udp://c.d").unwrap());
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
     }
+    return chars.all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
+}
 
-    #[test]
-    fn test_uri_join_query_with_url_is_not_abs() {
-        assert_eq!(
-            new_abs_url("https://a.b").unwrap().join("x?next=https://c.d/e").unwrap(),
-            new_abs_url("https://a.b/x?next=https://c.d/e").unwrap()
-        );
+/// Parse a url, requiring a scheme and authority.
+pub fn new_abs_url(raw: impl AsRef<str>) -> Result<Uri, Error> {
+    let raw = raw.as_ref();
+    let out = Uri::from_str(raw).map_err(Error::Parse)?;
+    if out.scheme().is_none() || out.authority().is_none() {
+        return Err(Error::MissingSchemeOrAuthority);
     }
-
-    #[test]
-    fn test_uri_join_new_root_path() {
-        assert_eq!(new_abs_url("https://a.b").unwrap().join("/x").unwrap(), new_abs_url("https://a.b/x").unwrap());
-    }
-
-    #[test]
-    fn test_uri_join_new_path() {
-        assert_eq!(new_abs_url("https://a.b").unwrap().join("x").unwrap(), new_abs_url("https://a.b/x").unwrap());
-    }
-
-    #[test]
-    fn test_uri_join_merge_root_path() {
-        assert_eq!(new_abs_url("https://a.b/c").unwrap().join("/x").unwrap(), new_abs_url("https://a.b/x").unwrap());
-    }
-
-    #[test]
-    fn test_uri_join_merge_path() {
-        assert_eq!(new_abs_url("https://a.b/c").unwrap().join("x").unwrap(), new_abs_url("https://a.b/c/x").unwrap());
-    }
-
-    #[test]
-    fn test_uri_join_new_query() {
-        assert_eq!(
-            new_abs_url("https://a.b/c").unwrap().join("x?y").unwrap(),
-            new_abs_url("https://a.b/c/x?y").unwrap()
-        );
-    }
-
-    #[test]
-    fn test_uri_join_replace_query() {
-        assert_eq!(
-            new_abs_url("https://a.b/c?d").unwrap().join("x?y").unwrap(),
-            new_abs_url("https://a.b/c/x?y").unwrap()
-        );
-    }
-
-    #[test]
-    fn test_uri_join_dotdot() {
-        assert_eq!(
-            new_abs_url("https://a.b/c/d").unwrap().join("../x").unwrap(),
-            new_abs_url("https://a.b/c/x").unwrap()
-        );
-        assert_eq!(
-            new_abs_url("https://a.b/c/d").unwrap().join("../../x").unwrap(),
-            new_abs_url("https://a.b/x").unwrap()
-        );
-        assert!(matches!(new_abs_url("https://a.b/c").unwrap().join("../../x"), Err(Error::PathEscapesRoot)));
-    }
-
-    #[test]
-    fn test_url_strip_suffix() {
-        assert_eq!(
-            new_abs_url("https://a.b/c/d").unwrap().trim_suffix("/d").unwrap(),
-            Some(new_abs_url("https://a.b/c").unwrap())
-        );
-        assert_eq!(new_abs_url("https://a.b/c/d").unwrap().trim_suffix("/x").unwrap(), None);
-    }
+    return Ok(out);
 }

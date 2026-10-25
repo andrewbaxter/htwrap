@@ -1,7 +1,24 @@
 #![cfg(test)]
 
 use {
+    http::{
+        HeaderMap,
+        HeaderValue,
+        Uri,
+        header::FORWARDED,
+    },
+    std::{
+        net::IpAddr,
+        str::FromStr,
+    },
     super::forwarded::{
+        FORWARDED_FOR,
+        FORWARDED_HOST,
+        FORWARDED_PROTO,
+        ForwardedHop,
+        Node,
+        NodeName,
+        NodePort,
         get_original_base_url,
         get_original_peer_ip,
         parse_all_forwarded,
@@ -10,29 +27,8 @@ use {
         parse_node,
         render_to_forwarded,
         trusted_hops,
-        ForwardedHop,
-        Node,
-        NodeName,
-        NodePort,
-        FORWARDED_FOR,
-        FORWARDED_HOST,
-        FORWARDED_PROTO,
-    },
-    http::{
-        header::FORWARDED,
-        HeaderMap,
-        HeaderValue,
-        Uri,
-    },
-    std::{
-        net::IpAddr,
-        str::FromStr,
     },
 };
-
-fn ip(s: &str) -> IpAddr {
-    return IpAddr::from_str(s).unwrap();
-}
 
 fn do_test_forwarded(want_str: &str, want_hop: Vec<ForwardedHop>) {
     let want_str = HeaderValue::from_str(want_str).unwrap();
@@ -45,54 +41,29 @@ fn do_test_forwarded(want_str: &str, want_hop: Vec<ForwardedHop>) {
 }
 
 #[test]
-fn rt_forwarded1() {
-    do_test_forwarded(
-        "for=\"[::1]:59954\"; proto=https; host=xyz.abc; path=\"/.well-known/openid-configuration\"",
-        vec![ForwardedHop {
-            for_: Some(Node::new(ip("::1"), Some(59954))),
-            proto: Some(b"https".into()),
-            host: Some(b"xyz.abc".into()),
-            path: Some(b"/.well-known/openid-configuration".into()),
-        }],
-    );
+fn forwarded_takes_precedence() {
+    let mut m = HeaderMap::new();
+    m.append(FORWARDED_FOR, HeaderValue::from_static("9.9.9.9"));
+    m.append(FORWARDED, HeaderValue::from_static("for=1.2.3.4"));
+    let hops = parse_all_forwarded(&m).unwrap();
+    assert_eq!(hops.len(), 1);
+    assert_eq!(hops[0].for_, Some(Node::new(ip("1.2.3.4"), None)));
+}
+
+fn ip(s: &str) -> IpAddr {
+    return IpAddr::from_str(s).unwrap();
 }
 
 #[test]
-fn rt_forwarded_multi_hop() {
-    do_test_forwarded(
-        "for=\"1.2.3.4:100\"; proto=https; host=a.b, for=10.0.0.1; proto=http; host=\"c:8080\"",
-        vec![ForwardedHop {
-            for_: Some(Node::new(ip("1.2.3.4"), Some(100))),
-            proto: Some(b"https".into()),
-            host: Some(b"a.b".into()),
-            path: None,
-        }, ForwardedHop {
-            for_: Some(Node::new(ip("10.0.0.1"), None)),
-            proto: Some(b"http".into()),
-            host: Some(b"c:8080".into()),
-            path: None,
-        }],
-    );
-}
-
-#[test]
-fn parse_forwarded_lenient_unquoted() {
-    // Accept unquoted values even where the RFC requires quotes
-    let v = HeaderValue::from_static("for=1.2.3.4:5;proto=https;path=/a/b , for=[::1]");
-    let hops = parse_forwarded(&v).unwrap();
-    assert_eq!(hops.len(), 2);
-    assert_eq!(hops[0].for_, Some(Node::new(ip("1.2.3.4"), Some(5))));
-    assert_eq!(hops[0].path.as_deref(), Some(b"/a/b" as &[u8]));
-    assert_eq!(hops[1].for_, Some(Node::new(ip("::1"), None)));
-}
-
-#[test]
-fn xff_trim_and_ports() {
+fn no_forwarded() {
+    let m = HeaderMap::new();
+    let hops = parse_all_forwarded(&m).unwrap();
+    assert!(hops.is_empty());
+    assert_eq!(get_original_peer_ip(&hops, ip("127.0.0.1")), ip("127.0.0.1"));
     assert_eq!(
-        parse_forwarded_for(&HeaderValue::from_static("1.2.3.4, 5.6.7.8:99 ,[::1]:7")).unwrap(),
-        vec![Node::new(ip("1.2.3.4"), None), Node::new(ip("5.6.7.8"), Some(99)), Node::new(ip("::1"), Some(7))]
+        get_original_base_url(&Uri::from_static("http://internal/x?y"), &hops).unwrap(),
+        Uri::from_static("http://internal")
     );
-    assert!(parse_forwarded_for(&HeaderValue::from_static("1.2.3.4.5")).is_err());
 }
 
 #[test]
@@ -136,58 +107,44 @@ fn obfuscated_nodes() {
 }
 
 #[test]
-fn x_forwarded_single_proto_multi_for() {
-    let mut m = HeaderMap::new();
-    m.append(FORWARDED_FOR, HeaderValue::from_static("1.2.3.4, 10.0.0.1"));
-    m.append(FORWARDED_PROTO, HeaderValue::from_static("https"));
-    m.append(FORWARDED_HOST, HeaderValue::from_static("a.b"));
-    let hops = parse_all_forwarded(&m).unwrap();
-    assert_eq!(hops, vec![ForwardedHop {
-        for_: Some(Node::new(ip("1.2.3.4"), None)),
-        proto: Some(b"https".into()),
-        host: Some(b"a.b".into()),
-        path: None,
-    }, ForwardedHop {
-        for_: Some(Node::new(ip("10.0.0.1"), None)),
-        proto: None,
-        host: None,
-        path: None,
-    }]);
-    assert_eq!(get_original_peer_ip(&hops, ip("127.0.0.1")), ip("1.2.3.4"));
-    assert_eq!(
-        get_original_base_url(&Uri::from_static("http://internal/x"), &hops).unwrap(),
-        Uri::from_static("https://a.b")
+fn parse_forwarded_lenient_unquoted() {
+    // Accept unquoted values even where the RFC requires quotes
+    let v = HeaderValue::from_static("for=1.2.3.4:5;proto=https;path=/a/b , for=[::1]");
+    let hops = parse_forwarded(&v).unwrap();
+    assert_eq!(hops.len(), 2);
+    assert_eq!(hops[0].for_, Some(Node::new(ip("1.2.3.4"), Some(5))));
+    assert_eq!(hops[0].path.as_deref(), Some(b"/a/b" as &[u8]));
+    assert_eq!(hops[1].for_, Some(Node::new(ip("::1"), None)));
+}
+
+#[test]
+fn rt_forwarded1() {
+    do_test_forwarded(
+        "for=\"[::1]:59954\"; proto=https; host=xyz.abc; path=\"/.well-known/openid-configuration\"",
+        vec![ForwardedHop {
+            for_: Some(Node::new(ip("::1"), Some(59954))),
+            proto: Some(b"https".into()),
+            host: Some(b"xyz.abc".into()),
+            path: Some(b"/.well-known/openid-configuration".into()),
+        }],
     );
 }
 
 #[test]
-fn x_forwarded_mismatch() {
-    let mut m = HeaderMap::new();
-    m.append(FORWARDED_FOR, HeaderValue::from_static("1.2.3.4, 10.0.0.1, 10.0.0.2"));
-    m.append(FORWARDED_PROTO, HeaderValue::from_static("https"));
-    m.append(FORWARDED_PROTO, HeaderValue::from_static("http"));
-    assert!(parse_all_forwarded(&m).is_err());
-}
-
-#[test]
-fn forwarded_takes_precedence() {
-    let mut m = HeaderMap::new();
-    m.append(FORWARDED_FOR, HeaderValue::from_static("9.9.9.9"));
-    m.append(FORWARDED, HeaderValue::from_static("for=1.2.3.4"));
-    let hops = parse_all_forwarded(&m).unwrap();
-    assert_eq!(hops.len(), 1);
-    assert_eq!(hops[0].for_, Some(Node::new(ip("1.2.3.4"), None)));
-}
-
-#[test]
-fn no_forwarded() {
-    let m = HeaderMap::new();
-    let hops = parse_all_forwarded(&m).unwrap();
-    assert!(hops.is_empty());
-    assert_eq!(get_original_peer_ip(&hops, ip("127.0.0.1")), ip("127.0.0.1"));
-    assert_eq!(
-        get_original_base_url(&Uri::from_static("http://internal/x?y"), &hops).unwrap(),
-        Uri::from_static("http://internal")
+fn rt_forwarded_multi_hop() {
+    do_test_forwarded(
+        "for=\"1.2.3.4:100\"; proto=https; host=a.b, for=10.0.0.1; proto=http; host=\"c:8080\"",
+        vec![ForwardedHop {
+            for_: Some(Node::new(ip("1.2.3.4"), Some(100))),
+            proto: Some(b"https".into()),
+            host: Some(b"a.b".into()),
+            path: None,
+        }, ForwardedHop {
+            for_: Some(Node::new(ip("10.0.0.1"), None)),
+            proto: Some(b"http".into()),
+            host: Some(b"c:8080".into()),
+            path: None,
+        }],
     );
 }
 
@@ -226,4 +183,47 @@ fn trusted_hops_by_address() {
     let v = HeaderValue::from_static("for=1.1.1.1, for=unknown, for=10.0.0.1");
     let hops = parse_forwarded(&v).unwrap();
     assert_eq!(trusted_hops(&hops, ip("10.0.0.2"), trusted).len(), 2);
+}
+
+#[test]
+fn x_forwarded_mismatch() {
+    let mut m = HeaderMap::new();
+    m.append(FORWARDED_FOR, HeaderValue::from_static("1.2.3.4, 10.0.0.1, 10.0.0.2"));
+    m.append(FORWARDED_PROTO, HeaderValue::from_static("https"));
+    m.append(FORWARDED_PROTO, HeaderValue::from_static("http"));
+    assert!(parse_all_forwarded(&m).is_err());
+}
+
+#[test]
+fn x_forwarded_single_proto_multi_for() {
+    let mut m = HeaderMap::new();
+    m.append(FORWARDED_FOR, HeaderValue::from_static("1.2.3.4, 10.0.0.1"));
+    m.append(FORWARDED_PROTO, HeaderValue::from_static("https"));
+    m.append(FORWARDED_HOST, HeaderValue::from_static("a.b"));
+    let hops = parse_all_forwarded(&m).unwrap();
+    assert_eq!(hops, vec![ForwardedHop {
+        for_: Some(Node::new(ip("1.2.3.4"), None)),
+        proto: Some(b"https".into()),
+        host: Some(b"a.b".into()),
+        path: None,
+    }, ForwardedHop {
+        for_: Some(Node::new(ip("10.0.0.1"), None)),
+        proto: None,
+        host: None,
+        path: None,
+    }]);
+    assert_eq!(get_original_peer_ip(&hops, ip("127.0.0.1")), ip("1.2.3.4"));
+    assert_eq!(
+        get_original_base_url(&Uri::from_static("http://internal/x"), &hops).unwrap(),
+        Uri::from_static("https://a.b")
+    );
+}
+
+#[test]
+fn xff_trim_and_ports() {
+    assert_eq!(
+        parse_forwarded_for(&HeaderValue::from_static("1.2.3.4, 5.6.7.8:99 ,[::1]:7")).unwrap(),
+        vec![Node::new(ip("1.2.3.4"), None), Node::new(ip("5.6.7.8"), Some(99)), Node::new(ip("::1"), Some(7))]
+    );
+    assert!(parse_forwarded_for(&HeaderValue::from_static("1.2.3.4.5")).is_err());
 }
