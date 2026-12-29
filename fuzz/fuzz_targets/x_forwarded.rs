@@ -1,6 +1,11 @@
 #![no_main]
 
 use {
+    http::{
+        HeaderMap,
+        HeaderValue,
+        Uri,
+    },
     htwrap::htserve::forwarded::{
         FORWARDED_FOR,
         FORWARDED_HOST,
@@ -11,11 +16,6 @@ use {
         parse_all_forwarded,
         render_to_x_forwarded,
         trusted_hops,
-    },
-    http::{
-        HeaderMap,
-        HeaderValue,
-        Uri,
     },
     libfuzzer_sys::fuzz_target,
     std::net::IpAddr,
@@ -53,7 +53,6 @@ fuzz_target!(|data: &[u8]| {
     let _ = get_original_peer_ip(t, peer);
     let _ = get_original_base_url(&Uri::from_static("http://internal/x"), t);
     let _ = get_original_base_url(&Uri::from_static("http://internal/x"), &hops);
-
     let mut m2 = HeaderMap::new();
     render_to_x_forwarded(&mut m2, &hops).unwrap();
     let _ = (FORWARDED_FOR, FORWARDED_HOST, FORWARDED_PATH, FORWARDED_PROTO);

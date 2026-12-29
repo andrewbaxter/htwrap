@@ -36,7 +36,6 @@ fuzz_target!(|data: &[u8]| {
             assert!(!is_dot(seg), "{}", path);
         }
     }
-
     let rejoined = base.join(joined.to_string()).unwrap();
     assert_eq!(rejoined, joined);
 });

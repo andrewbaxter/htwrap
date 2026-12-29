@@ -32,6 +32,7 @@ use {
     std::{
         collections::HashMap,
         error::Error,
+        future::Future,
         net::SocketAddr,
         sync::Arc,
         time::Duration,
@@ -195,117 +196,7 @@ pub fn root_handle_http<
             return;
         },
     };
-    root_handle_http_inner(log, limits, false, peer_addr, stream, handler);
-}
-
-/// Serve http on an already-established stream (plain tcp, tls, unix socket, etc)
-/// in a new task. Protocol (HTTP/1 or /2) is detected automatically.
-pub fn root_handle_http_inner<
-    I: 'static + Send + AsyncRead + AsyncWrite + Unpin,
-    OD: 'static + Send + Buf,
-    OE: 'static + Send + Sync + std::error::Error,
-    O: 'static + Send + Default + http_body::Body<Data = OD, Error = OE>,
->(log: &Log, limits: Limits, https: bool, peer_addr: SocketAddr, stream: I, handler: Arc<dyn Handler<O>>) {
-    let log = log.clone();
-    tokio::task::spawn(async move {
-        let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-        builder.http1().timer(TokioTimer::new()).header_read_timeout(limits.header_read_time);
-        builder.http2().timer(TokioTimer::new());
-        match async {
-            match builder.serve_connection_with_upgrades(TokioIo::new(stream), service_fn({
-                move |req| {
-                    let handler = handler.clone();
-                    async move {
-                        let (head, body) = req.into_parts();
-
-                        // Fix up missing url parts...
-                        let mut parts = head.uri.clone().into_parts();
-                        if parts.scheme.is_none() {
-                            parts.scheme = Some(if https {
-                                Scheme::HTTPS
-                            } else {
-                                Scheme::HTTP
-                            });
-                        }
-                        let authority = if let Some(host1) = head.headers.get(HOST) {
-                            Authority::try_from(host1.as_bytes())
-                        } else if let Some(a) = &parts.authority {
-                            Authority::try_from(a.as_str().rsplit('@').next().unwrap())
-                        } else {
-                            Authority::try_from("")
-                        };
-                        let url = match authority.map(|a| {
-                            parts.authority = Some(a);
-                            Uri::from_parts(parts)
-                        }) {
-                            Ok(Ok(u)) => u,
-                            _ => {
-                                return Ok(
-                                    Response::builder().status(StatusCode::BAD_REQUEST).body(O::default()).unwrap(),
-                                ) as
-                                    Result<_, std::convert::Infallible>;
-                            },
-                        };
-
-                        // Grab and normalize path/query
-                        let path;
-                        let query;
-                        match head.uri.path_and_query() {
-                            Some(pq) => {
-                                path = pq.path().trim_end_matches('/');
-                                query = pq.query().unwrap_or_default();
-                            },
-                            None => {
-                                path = "";
-                                query = "";
-                            },
-                        }
-
-                        // Assemble args
-                        return Ok(handler.handle(HandlerArgs {
-                            peer_addr: peer_addr,
-                            subpath: path,
-                            query: query,
-                            url: url,
-                            head: &head,
-                            body: body,
-                        }).await);
-                    }
-                }
-            })).await {
-                Ok(_) => { },
-                Err(e) => superif!({
-                    // Please, hyper, just because you've erased the type doesn't mean you've
-                    // magically avoided breaking changes
-                    let Some(e) = e.downcast_ref::<hyper::Error>() else {
-                        break 'bad;
-                    };
-                    let Some(e) = e.source() else {
-                        break 'bad;
-                    };
-                    let Some(e) = e.downcast_ref::<std::io::Error>() else {
-                        break 'bad;
-                    };
-                    match e.kind() {
-                        std::io::ErrorKind::NotConnected => {
-                            // nop
-                        },
-                        _ => {
-                            break 'bad;
-                        },
-                    }
-                } 'bad {
-                    return Err(loga::err(format!("Error serving connection: {:?}", e)));
-                }),
-            };
-            return Ok(()) as Result<(), loga::Error>;
-        }.await {
-            Ok(_) => (),
-            Err(e) => {
-                log.log_err(loga::DEBUG, e.context("Error serving connection"));
-            },
-        }
-    });
+    tokio::task::spawn(serve_http(log, limits, false, peer_addr, stream, handler, std::future::pending()));
 }
 
 /// Serve https on a tcp connection, in a new task. Returns immediately; the TLS
@@ -322,21 +213,163 @@ pub fn root_handle_https<
             return;
         },
     };
+    tokio::task::spawn(serve_https(log, limits, tls_acceptor, peer_addr, stream, handler, std::future::pending()));
+}
+
+/// Serve http on an already-established stream (plain tcp, tls, unix socket, etc)
+/// until the connection closes. Protocol (HTTP/1 or /2) is detected automatically.
+pub fn serve_http<
+    I: 'static + Send + AsyncRead + AsyncWrite + Unpin,
+    OD: 'static + Send + Buf,
+    OE: 'static + Send + Sync + std::error::Error,
+    O: 'static + Send + Default + http_body::Body<Data = OD, Error = OE>,
+>(
+    log: &Log,
+    limits: Limits,
+    https: bool,
+    peer_addr: SocketAddr,
+    stream: I,
+    handler: Arc<dyn Handler<O>>,
+    shutdown: impl 'static + Send + Future<Output = ()>,
+) -> impl 'static + Send + Future<Output = ()> {
     let log = log.clone();
-    tokio::task::spawn(async move {
-        let stream = match timeout(limits.tls_handshake_time, tls_acceptor.accept(stream)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                log.log_err(loga::DEBUG, loga::err(e).context("Error establishing TLS connection"));
-                return;
-            },
-            Err(_) => {
-                log.log_err(loga::DEBUG, loga::err("Timeout establishing TLS connection"));
-                return;
-            },
+    return async move {
+        let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        builder.http1().timer(TokioTimer::new()).header_read_timeout(limits.header_read_time);
+        builder.http2().timer(TokioTimer::new());
+        let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), service_fn({
+            move |req| {
+                let handler = handler.clone();
+                async move {
+                    let (head, body) = req.into_parts();
+
+                    // Fix up missing url parts...
+                    let mut parts = head.uri.clone().into_parts();
+                    if parts.scheme.is_none() {
+                        parts.scheme = Some(if https {
+                            Scheme::HTTPS
+                        } else {
+                            Scheme::HTTP
+                        });
+                    }
+                    let authority = if let Some(host1) = head.headers.get(HOST) {
+                        Authority::try_from(host1.as_bytes())
+                    } else if let Some(a) = &parts.authority {
+                        Authority::try_from(a.as_str().rsplit('@').next().unwrap())
+                    } else {
+                        Authority::try_from("")
+                    };
+                    let url = match authority.map(|a| {
+                        parts.authority = Some(a);
+                        Uri::from_parts(parts)
+                    }) {
+                        Ok(Ok(u)) => u,
+                        _ => {
+                            return Ok(
+                                Response::builder().status(StatusCode::BAD_REQUEST).body(O::default()).unwrap(),
+                            ) as
+                                Result<_, std::convert::Infallible>;
+                        },
+                    };
+
+                    // Grab and normalize path/query
+                    let path;
+                    let query;
+                    match head.uri.path_and_query() {
+                        Some(pq) => {
+                            path = pq.path().trim_end_matches('/');
+                            query = pq.query().unwrap_or_default();
+                        },
+                        None => {
+                            path = "";
+                            query = "";
+                        },
+                    }
+
+                    // Assemble args
+                    return Ok(handler.handle(HandlerArgs {
+                        peer_addr: peer_addr,
+                        subpath: path,
+                        query: query,
+                        url: url,
+                        head: &head,
+                        body: body,
+                    }).await);
+                }
+            }
+        }));
+        tokio::pin!(conn, shutdown);
+        let res = tokio::select!{
+            r = conn.as_mut() => r,
+            _ = shutdown.as_mut() => {
+                conn.as_mut().graceful_shutdown();
+                conn.await
+            }
         };
-        root_handle_http_inner(&log, limits, true, peer_addr, stream, handler);
-    });
+        match res {
+            Ok(_) => { },
+            Err(e) => superif!({
+                // Please, hyper, just because you've erased the type doesn't mean you've
+                // magically avoided breaking changes
+                let Some(e) = e.downcast_ref::<hyper::Error>() else {
+                    break 'bad;
+                };
+                let Some(e) = e.source() else {
+                    break 'bad;
+                };
+                let Some(e) = e.downcast_ref::<std::io::Error>() else {
+                    break 'bad;
+                };
+                match e.kind() {
+                    std::io::ErrorKind::NotConnected => {
+                        // nop
+                    },
+                    _ => {
+                        break 'bad;
+                    },
+                }
+            } 'bad {
+                log.log_err(loga::DEBUG, loga::err(format!("Error serving connection: {:?}", e)));
+            }),
+        };
+    };
+}
+
+pub fn serve_https<
+    I: 'static + Send + AsyncRead + AsyncWrite + Unpin,
+    OD: 'static + Send + Buf,
+    OE: 'static + Send + Sync + std::error::Error,
+    O: 'static + Send + Default + http_body::Body<Data = OD, Error = OE>,
+>(
+    log: &Log,
+    limits: Limits,
+    tls_acceptor: TlsAcceptor,
+    peer_addr: SocketAddr,
+    stream: I,
+    handler: Arc<dyn Handler<O>>,
+    shutdown: impl 'static + Send + Future<Output = ()>,
+) -> impl 'static + Send + Future<Output = ()> {
+    let log = log.clone();
+    return async move {
+        let mut shutdown = Box::pin(shutdown);
+        let stream = tokio::select!{
+            r = timeout(limits.tls_handshake_time, tls_acceptor.accept(stream)) => match r {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    log.log_err(loga::DEBUG, loga::err(e).context("Error establishing TLS connection"));
+                    return;
+                },
+                Err(_) => {
+                    log.log_err(loga::DEBUG, loga::err("Timeout establishing TLS connection"));
+                    return;
+                },
+            },
+            _ = shutdown.as_mut() => {
+                return;
+            }
+        };
+        serve_http(&log, limits, true, peer_addr, stream, handler, shutdown).await;
+    };
 }
 
 /// Build a TLS acceptor with ALPN for HTTP/2 and HTTP/1.1 and no client

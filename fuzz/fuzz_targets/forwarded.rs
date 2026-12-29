@@ -1,15 +1,15 @@
 #![no_main]
 
 use {
-    htwrap::htserve::forwarded::{
-        parse_forwarded,
-        parse_node,
-        render_to_forwarded,
-    },
     http::{
         HeaderMap,
         HeaderValue,
         header::FORWARDED,
+    },
+    htwrap::htserve::forwarded::{
+        parse_forwarded,
+        parse_node,
+        render_to_forwarded,
     },
     libfuzzer_sys::fuzz_target,
 };
@@ -26,7 +26,6 @@ fuzz_target!(|data: &[u8]| {
     let Ok(hops) = parse_forwarded(&v) else {
         return;
     };
-
     let mut m = HeaderMap::new();
     render_to_forwarded(&mut m, &hops).unwrap();
     let hops2 = parse_forwarded(m.get(FORWARDED).unwrap()).unwrap();

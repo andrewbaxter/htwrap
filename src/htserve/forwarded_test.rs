@@ -118,6 +118,17 @@ fn parse_forwarded_lenient_unquoted() {
 }
 
 #[test]
+fn quoted_separators_and_escapes() {
+    let v = HeaderValue::from_static("for=\"[::1]:5\"; host=\"a;b,c\"; path=\"q\\\"x\\\\y\", for=1.2.3.4");
+    let hops = parse_forwarded(&v).unwrap();
+    assert_eq!(hops.len(), 2);
+    assert_eq!(hops[0].for_, Some(Node::new(ip("::1"), Some(5))));
+    assert_eq!(hops[0].host.as_deref(), Some(b"a;b,c" as &[u8]));
+    assert_eq!(hops[0].path.as_deref(), Some(b"q\"x\\y" as &[u8]));
+    assert_eq!(hops[1].for_, Some(Node::new(ip("1.2.3.4"), None)));
+}
+
+#[test]
 fn rt_forwarded1() {
     do_test_forwarded(
         "for=\"[::1]:59954\"; proto=https; host=xyz.abc; path=\"/.well-known/openid-configuration\"",
@@ -217,17 +228,6 @@ fn x_forwarded_single_proto_multi_for() {
         get_original_base_url(&Uri::from_static("http://internal/x"), &hops).unwrap(),
         Uri::from_static("https://a.b")
     );
-}
-
-#[test]
-fn quoted_separators_and_escapes() {
-    let v = HeaderValue::from_static("for=\"[::1]:5\"; host=\"a;b,c\"; path=\"q\\\"x\\\\y\", for=1.2.3.4");
-    let hops = parse_forwarded(&v).unwrap();
-    assert_eq!(hops.len(), 2);
-    assert_eq!(hops[0].for_, Some(Node::new(ip("::1"), Some(5))));
-    assert_eq!(hops[0].host.as_deref(), Some(b"a;b,c" as &[u8]));
-    assert_eq!(hops[0].path.as_deref(), Some(b"q\"x\\y" as &[u8]));
-    assert_eq!(hops[1].for_, Some(Node::new(ip("1.2.3.4"), None)));
 }
 
 #[test]

@@ -28,72 +28,6 @@ use {
     },
 };
 
-/// Arbitrary bytes that are legal in a header value.
-fn header_bytes() -> impl Strategy<Value = Vec<u8>> {
-    return prop::collection::vec(
-        prop_oneof![
-            // Bias towards the syntax characters the parser cares about
-            5 => prop:: sample:: select(b",;=\"\\[]:_ \t".to_vec()),
-            5 => b'0'..= b'9',
-            3 => b'a'..= b'z',
-            1 => 0x20u8 ..= 0x7e,
-            1 => 0x80u8 ..= 0xff,
-        ],
-        0 .. 64,
-    );
-}
-
-fn header_value() -> impl Strategy<Value = HeaderValue> {
-    return header_bytes().prop_filter_map("Not a valid header value", |b| HeaderValue::from_bytes(&b).ok());
-}
-
-fn obfuscated() -> impl Strategy<Value = String> {
-    return "_[A-Za-z0-9._-]{1,8}";
-}
-
-fn node() -> impl Strategy<Value = Node> {
-    let name =
-        prop_oneof![
-            any::<IpAddr>().prop_map(NodeName::Ip),
-            obfuscated().prop_map(NodeName::Obfuscated),
-            Just(NodeName::Unknown)
-        ];
-    let port =
-        prop::option::of(
-            prop_oneof![any::<u16>().prop_map(NodePort::Port), obfuscated().prop_map(NodePort::Obfuscated)],
-        );
-    return (name, port).prop_map(|(name, port)| Node {
-        name: name,
-        port: port,
-    });
-}
-
-/// A value for `proto`/`host`/`path`, anything that's legal in a header value.
-fn param() -> impl Strategy<Value = Cow<'static, [u8]>> {
-    return prop::collection::vec(
-        prop_oneof![5 => b'a'..= b'z', 2 => prop:: sample:: select(b"/.:-_ ,;=\"\\".to_vec()), 1 => 0x21u8 ..= 0x7e,],
-        1 .. 16,
-    ).prop_map(Cow::Owned);
-}
-
-fn hop() -> impl Strategy<Value = ForwardedHop<'static>> {
-    return (
-        prop::option::of(node()),
-        prop::option::of(param()),
-        prop::option::of(param()),
-        prop::option::of(param()),
-    ).prop_map(|(for_, proto, host, path)| ForwardedHop {
-        for_: for_,
-        proto: proto,
-        host: host,
-        path: path,
-    });
-}
-
-fn hops() -> impl Strategy<Value = Vec<ForwardedHop<'static>>> {
-    return prop::collection::vec(hop(), 0 .. 5);
-}
-
 proptest!{
     #[test] fn parse_forwarded_never_panics(v in header_value()) {
         let _ = parse_forwarded(&v);
@@ -200,11 +134,10 @@ proptest!{
             prop_assert!(t.is_empty());
             return Ok(());
         }
-
         prop_assert_eq!(t, &hops[hops.len() - t.len()..]);
 
-        // Every hop except the last was written by the proxy named in the following
-        // hop's `for`, which must be trusted
+        // Every hop except the last was written by the proxy named in the following hop's
+        // `for`, which must be trusted
         for i in 1 .. t.len() {
             let ip = t[i].for_.as_ref().and_then(|n| n.ip()).unwrap();
             prop_assert!(trusted(ip));
@@ -217,4 +150,70 @@ proptest!{
             prop_assert!(before.for_.as_ref().and_then(|n| n.ip()).map(|ip| !trusted(ip)).unwrap_or(true));
         }
     }
+}
+
+/// Arbitrary bytes that are legal in a header value.
+fn header_bytes() -> impl Strategy<Value = Vec<u8>> {
+    return prop::collection::vec(
+        prop_oneof![
+            // Bias towards the syntax characters the parser cares about
+            5 => prop:: sample:: select(b",;=\"\\[]:_ \t".to_vec()),
+            5 => b'0'..= b'9',
+            3 => b'a'..= b'z',
+            1 => 0x20u8 ..= 0x7e,
+            1 => 0x80u8 ..= 0xff,
+        ],
+        0 .. 64,
+    );
+}
+
+fn header_value() -> impl Strategy<Value = HeaderValue> {
+    return header_bytes().prop_filter_map("Not a valid header value", |b| HeaderValue::from_bytes(&b).ok());
+}
+
+fn hop() -> impl Strategy<Value = ForwardedHop<'static>> {
+    return (
+        prop::option::of(node()),
+        prop::option::of(param()),
+        prop::option::of(param()),
+        prop::option::of(param()),
+    ).prop_map(|(for_, proto, host, path)| ForwardedHop {
+        for_: for_,
+        proto: proto,
+        host: host,
+        path: path,
+    });
+}
+
+fn hops() -> impl Strategy<Value = Vec<ForwardedHop<'static>>> {
+    return prop::collection::vec(hop(), 0 .. 5);
+}
+
+fn node() -> impl Strategy<Value = Node> {
+    let name =
+        prop_oneof![
+            any::<IpAddr>().prop_map(NodeName::Ip),
+            obfuscated().prop_map(NodeName::Obfuscated),
+            Just(NodeName::Unknown)
+        ];
+    let port =
+        prop::option::of(
+            prop_oneof![any::<u16>().prop_map(NodePort::Port), obfuscated().prop_map(NodePort::Obfuscated)],
+        );
+    return (name, port).prop_map(|(name, port)| Node {
+        name: name,
+        port: port,
+    });
+}
+
+fn obfuscated() -> impl Strategy<Value = String> {
+    return "_[A-Za-z0-9._-]{1,8}";
+}
+
+/// A value for `proto`/`host`/`path`, anything that's legal in a header value.
+fn param() -> impl Strategy<Value = Cow<'static, [u8]>> {
+    return prop::collection::vec(
+        prop_oneof![5 => b'a'..= b'z', 2 => prop:: sample:: select(b"/.:-_ ,;=\"\\".to_vec()), 1 => 0x21u8 ..= 0x7e,],
+        1 .. 16,
+    ).prop_map(Cow::Owned);
 }

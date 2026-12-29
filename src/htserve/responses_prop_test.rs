@@ -9,30 +9,6 @@ use {
     },
 };
 
-/// Render a `Range` header from `(start, end)` pairs where `None` is an omitted
-/// bound.
-fn render(specs: &[(Option<u64>, Option<u64>)]) -> String {
-    let mut out = "bytes=".to_string();
-    for (i, (s, e)) in specs.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        if let Some(s) = s {
-            out.push_str(&s.to_string());
-        }
-        out.push('-');
-        if let Some(e) = e {
-            out.push_str(&e.to_string());
-        }
-    }
-    return out;
-}
-
-fn spec() -> impl Strategy<Value = (Option<u64>, Option<u64>)> {
-    let bound = prop_oneof![3 =>(0u64 .. 200).prop_map(Some), 1 => any::< u64 >().prop_map(Some), 1 => Just(None),];
-    return (bound.clone(), bound);
-}
-
 proptest!{
     #[test] fn parse_ranges_never_panics(header in "\\PC{0,64}", total in any::< u64 >()) {
         let _ = parse_ranges(&header, total);
@@ -95,4 +71,28 @@ proptest!{
             prop_assert_eq!(got, Ok(vec![(total.saturating_sub(len), total)]));
         }
     }
+}
+
+/// Render a `Range` header from `(start, end)` pairs where `None` is an omitted
+/// bound.
+fn render(specs: &[(Option<u64>, Option<u64>)]) -> String {
+    let mut out = "bytes=".to_string();
+    for (i, (s, e)) in specs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if let Some(s) = s {
+            out.push_str(&s.to_string());
+        }
+        out.push('-');
+        if let Some(e) = e {
+            out.push_str(&e.to_string());
+        }
+    }
+    return out;
+}
+
+fn spec() -> impl Strategy<Value = (Option<u64>, Option<u64>)> {
+    let bound = prop_oneof![3 =>(0u64 .. 200).prop_map(Some), 1 => any::< u64 >().prop_map(Some), 1 => Just(None),];
+    return (bound.clone(), bound);
 }

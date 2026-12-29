@@ -287,71 +287,6 @@ pub fn parse_all_forwarded<'a>(headers: &'a HeaderMap) -> Result<Forwarded<'a>, 
     return Ok(out);
 }
 
-/// Split on `sep`, ignoring separators inside quoted strings.
-fn split_unquoted(v: &[u8], sep: u8) -> Vec<&[u8]> {
-    let mut out = vec![];
-    let mut start = 0;
-    let mut in_quote = false;
-    let mut i = 0;
-    while i < v.len() {
-        match v[i] {
-            b'\\' if in_quote => {
-                i += 1;
-            },
-            b'"' => {
-                in_quote = !in_quote;
-            },
-            b if b == sep && !in_quote => {
-                out.push(&v[start .. i]);
-                start = i + 1;
-            },
-            _ => { },
-        }
-        i += 1;
-    }
-    out.push(&v[start..]);
-    return out;
-}
-
-/// Remove quotes and unescape a parameter value. Unquoted values are accepted
-/// as-is, even where the RFC requires quotes.
-fn unquote(v: &[u8]) -> Cow<'_, [u8]> {
-    let v = v.trim_ascii();
-    let Some(inner) = v.strip_prefix(b"\"") else {
-        return Cow::Borrowed(v);
-    };
-
-    // Anything after the closing quote is ignored; a missing closing quote is
-    // tolerated
-    let mut end = inner.len();
-    let mut i = 0;
-    while i < inner.len() {
-        match inner[i] {
-            b'\\' => i += 1,
-            b'"' => {
-                end = i;
-                break;
-            },
-            _ => { },
-        }
-        i += 1;
-    }
-    let inner = &inner[..end];
-    if !inner.contains(&b'\\') {
-        return Cow::Borrowed(inner);
-    }
-    let mut out = Vec::with_capacity(inner.len());
-    let mut i = 0;
-    while i < inner.len() {
-        if inner[i] == b'\\' && i + 1 < inner.len() {
-            i += 1;
-        }
-        out.push(inner[i]);
-        i += 1;
-    }
-    return Cow::Owned(out);
-}
-
 /// Parse a `Forwarded` header value.
 pub fn parse_forwarded<'a>(v: &'a HeaderValue) -> Result<Forwarded<'a>, Error> {
     let mut out = vec![];
@@ -535,6 +470,32 @@ pub fn render_to_x_forwarded(m: &mut HeaderMap, f: &Forwarded) -> Result<(), Err
     return Ok(());
 }
 
+/// Split on `sep`, ignoring separators inside quoted strings.
+fn split_unquoted(v: &[u8], sep: u8) -> Vec<&[u8]> {
+    let mut out = vec![];
+    let mut start = 0;
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < v.len() {
+        match v[i] {
+            b'\\' if in_quote => {
+                i += 1;
+            },
+            b'"' => {
+                in_quote = !in_quote;
+            },
+            b if b == sep && !in_quote => {
+                out.push(&v[start .. i]);
+                start = i + 1;
+            },
+            _ => { },
+        }
+        i += 1;
+    }
+    out.push(&v[start..]);
+    return out;
+}
+
 pub fn strip_all_forwarded(headers: &mut HeaderMap) {
     while let Some(_) = headers.remove(FORWARDED_FOR) { }
     while let Some(_) = headers.remove(FORWARDED_PROTO) { }
@@ -567,6 +528,45 @@ pub fn trusted_hops<
         }
     }
     return &forwarded[start..];
+}
+
+/// Remove quotes and unescape a parameter value. Unquoted values are accepted
+/// as-is, even where the RFC requires quotes.
+fn unquote(v: &[u8]) -> Cow<'_, [u8]> {
+    let v = v.trim_ascii();
+    let Some(inner) = v.strip_prefix(b"\"") else {
+        return Cow::Borrowed(v);
+    };
+
+    // Anything after the closing quote is ignored; a missing closing quote is
+    // tolerated
+    let mut end = inner.len();
+    let mut i = 0;
+    while i < inner.len() {
+        match inner[i] {
+            b'\\' => i += 1,
+            b'"' => {
+                end = i;
+                break;
+            },
+            _ => { },
+        }
+        i += 1;
+    }
+    let inner = &inner[..end];
+    if !inner.contains(&b'\\') {
+        return Cow::Borrowed(inner);
+    }
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            i += 1;
+        }
+        out.push(inner[i]);
+        i += 1;
+    }
+    return Cow::Owned(out);
 }
 
 fn utf8<'a>(header: &'static str, v: &'a [u8]) -> Result<&'a str, Error> {

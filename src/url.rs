@@ -7,6 +7,15 @@ mod test {
     };
 
     #[test]
+    fn test_new_abs_url_rejects_degenerate() {
+        assert!(matches!(new_abs_url("://:"), Err(Error::MissingSchemeOrAuthority)));
+        assert!(matches!(new_abs_url("-://a.b"), Err(Error::MissingSchemeOrAuthority)));
+        assert!(matches!(new_abs_url("https://"), Err(_)));
+        assert!(matches!(new_abs_url("/a/b"), Err(Error::MissingSchemeOrAuthority)));
+        assert!(new_abs_url("https://a.b").is_ok());
+    }
+
+    #[test]
     fn test_uri_join_abs() {
         assert_eq!(new_abs_url("https://a.b").unwrap().join("udp://c.d").unwrap(), new_abs_url("udp://c.d").unwrap());
     }
@@ -22,6 +31,18 @@ mod test {
             new_abs_url("https://a.b/x").unwrap()
         );
         assert!(matches!(new_abs_url("https://a.b/c").unwrap().join("../../x"), Err(Error::PathEscapesRoot)));
+    }
+
+    #[test]
+    fn test_uri_join_fragment() {
+        assert_eq!(
+            new_abs_url("https://a.b/c").unwrap().join("x?y#z").unwrap(),
+            new_abs_url("https://a.b/c/x?y#z").unwrap()
+        );
+        assert_eq!(
+            new_abs_url("https://a.b/c").unwrap().join(".#z").unwrap(),
+            new_abs_url("https://a.b/c#z").unwrap()
+        );
     }
 
     #[test]
@@ -48,18 +69,6 @@ mod test {
     }
 
     #[test]
-    fn test_uri_join_fragment() {
-        assert_eq!(
-            new_abs_url("https://a.b/c").unwrap().join("x?y#z").unwrap(),
-            new_abs_url("https://a.b/c/x?y#z").unwrap()
-        );
-        assert_eq!(
-            new_abs_url("https://a.b/c").unwrap().join(".#z").unwrap(),
-            new_abs_url("https://a.b/c#z").unwrap()
-        );
-    }
-
-    #[test]
     fn test_uri_join_new_root_path() {
         assert_eq!(new_abs_url("https://a.b").unwrap().join("/x").unwrap(), new_abs_url("https://a.b/x").unwrap());
     }
@@ -78,15 +87,6 @@ mod test {
             new_abs_url("https://a.b/c?d").unwrap().join("x?y").unwrap(),
             new_abs_url("https://a.b/c/x?y").unwrap()
         );
-    }
-
-    #[test]
-    fn test_new_abs_url_rejects_degenerate() {
-        assert!(matches!(new_abs_url("://:"), Err(Error::MissingSchemeOrAuthority)));
-        assert!(matches!(new_abs_url("-://a.b"), Err(Error::MissingSchemeOrAuthority)));
-        assert!(matches!(new_abs_url("https://"), Err(_)));
-        assert!(matches!(new_abs_url("/a/b"), Err(Error::MissingSchemeOrAuthority)));
-        assert!(new_abs_url("https://a.b").is_ok());
     }
 
     #[test]

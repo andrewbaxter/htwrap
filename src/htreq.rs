@@ -16,6 +16,7 @@ mod test {
 use {
     crate::constants::HEADER_BEARER_PREFIX,
     flowcontrol::shed,
+    futures::FutureExt,
     hickory_resolver::{
         Hosts,
         TokioResolver,
@@ -423,6 +424,7 @@ impl<B: ReqBody> ConnInner<B> {
 
 #[must_use]
 pub struct ContinueSend<'a, B: ReqBody> {
+    alive: bool,
     body: Incoming,
     conn: &'a mut Conn<B>,
     inner: ConnInner<B>,
@@ -494,6 +496,30 @@ pub async fn delete(
     headers: &HeaderMap,
 ) -> Result<Vec<u8>, Error> {
     return send_simple(log, limits, conn, build_request("DELETE", url, headers, vec![])).await;
+}
+
+async fn drive_with<
+    B: ReqBody,
+    T,
+>(inner: &mut ConnInner<B>, alive: &mut bool, work: impl std::future::Future<Output = T>) -> Result<T, Error> {
+    let mut work = pin!(work);
+    if *alive {
+        select!{
+            r = inner.drive() => {
+                *alive = false;
+                if let Err(e) = r {
+                    return Err(Error::ConnectionClosed(Some(e)));
+                }
+            }
+            r = work.as_mut() => {
+                return Ok(r);
+            }
+        }
+    }
+    match work.as_mut().now_or_never() {
+        Some(r) => return Ok(r),
+        None => return Err(Error::ConnectionClosed(None)),
+    }
 }
 
 #[derive(Debug)]
@@ -854,12 +880,7 @@ pub async fn receive<
 >(limits: Limits, mut continue_send: ContinueSend<'a, B>) -> Result<Vec<u8>, Error> {
     let read = async {
         let work = Limited::new(&mut continue_send.body, limits.read_body_size).collect();
-        let body = select!{
-            r = continue_send.inner.drive() => {
-                return Err(Error::ConnectionClosed(r.err()));
-            }
-            r = work => r,
-        }.map_err(|e| {
+        let body = drive_with(&mut continue_send.inner, &mut continue_send.alive, work).await?.map_err(|e| {
             if e.is::<LengthLimitError>() {
                 return Error::BodyTooLarge(limits.read_body_size);
             }
@@ -876,7 +897,9 @@ pub async fn receive<
         }
         x = read => x ?,
     };
-    continue_send.conn.inner = Some(continue_send.inner);
+    if continue_send.alive {
+        continue_send.conn.inner = Some(continue_send.inner);
+    }
     return Ok(body);
 }
 
@@ -892,10 +915,7 @@ pub async fn receive_stream<
             _ = sleep(limits.read_idle_time) => {
                 return Err(Error::Timeout(Stage::ReadBodyIdle));
             }
-            r = continue_send.inner.drive() => {
-                return Err(Error::ConnectionClosed(r.err()));
-            }
-            r = continue_send.body.frame() => r,
+            r = drive_with(&mut continue_send.inner, &mut continue_send.alive, continue_send.body.frame()) => r ?,
         };
         let Some(frame) = frame else {
             break;
@@ -907,7 +927,9 @@ pub async fn receive_stream<
         };
         writer.write_all(&data).await.map_err(Error::Io)?;
     }
-    continue_send.conn.inner = Some(continue_send.inner);
+    if continue_send.alive {
+        continue_send.conn.inner = Some(continue_send.inner);
+    }
     return Ok(());
 }
 
@@ -1002,14 +1024,10 @@ pub async fn send<
     }
     let method = req.method().to_string();
     let url = req.uri().to_string();
+    let mut alive = true;
     let read = async {
         let work = inner.send_request(req);
-        let resp = select!{
-            r = inner.drive() => {
-                return Err(Error::ConnectionClosed(r.err()));
-            }
-            r = work => r,
-        }.map_err(Error::Http)?;
+        let resp = drive_with(&mut inner, &mut alive, work).await?.map_err(Error::Http)?;
         return Ok(resp);
     };
     let resp = select!{
@@ -1029,6 +1047,7 @@ pub async fn send<
         body: resp.into_body(),
         inner: inner,
         conn: conn,
+        alive: alive,
     }));
 }
 
