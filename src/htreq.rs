@@ -935,12 +935,12 @@ pub async fn receive_stream<
 
 /// Resolve ipv4 and ipv6 addresses for a host using the default system resolver.
 pub async fn resolve(limits: Limits, host: &Host) -> Result<Ips, Error> {
-    return resolve_with(&default_resolver()?, limits, host).await;
+    return resolve_inner(default_resolver, limits, host).await;
 }
 
-/// Resolve ipv4 and ipv6 addresses for a host. `/etc/hosts` is consulted first,
-/// then the given resolver. Results are shuffled.
-pub async fn resolve_with(resolver: &TokioResolver, limits: Limits, host: &Host) -> Result<Ips, Error> {
+async fn resolve_inner<
+    R: std::borrow::Borrow<TokioResolver>,
+>(get_resolver: impl FnOnce() -> Result<R, Error>, limits: Limits, host: &Host) -> Result<Ips, Error> {
     let mut out = Ips::default();
     match host {
         Host::Ip(i) => {
@@ -980,8 +980,9 @@ pub async fn resolve_with(resolver: &TokioResolver, limits: Limits, host: &Host)
                     }
                 }
                 // Do actual internet search
+                let resolver = get_resolver()?;
                 let lookup =
-                    timeout(limits.resolve_time, resolver.lookup_ip(&host))
+                    timeout(limits.resolve_time, resolver.borrow().lookup_ip(&host))
                         .await
                         .map_err(|_| Error::Timeout(Stage::Resolve))?
                         .map_err(Error::Resolve)?;
@@ -997,6 +998,12 @@ pub async fn resolve_with(resolver: &TokioResolver, limits: Limits, host: &Host)
         out.ipv6s.shuffle(&mut r);
     }
     return Ok(out);
+}
+
+/// Resolve ipv4 and ipv6 addresses for a host. `/etc/hosts` is consulted first,
+/// then the given resolver. Results are shuffled.
+pub async fn resolve_with(resolver: &TokioResolver, limits: Limits, host: &Host) -> Result<Ips, Error> {
+    return resolve_inner(|| Ok(resolver), limits, host).await;
 }
 
 /// Send a request on a connection, return the status, headers and a `ContinueSend`
